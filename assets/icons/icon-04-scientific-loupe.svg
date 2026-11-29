@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bg4" x1="16" y1="16" x2="240" y2="240" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#27272A"/>
+      <stop offset="100%" stop-color="#111114"/>
+    </linearGradient>
+    <linearGradient id="amber4" x1="64" y1="64" x2="196" y2="196" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FBBF24"/>
+      <stop offset="100%" stop-color="#EA580C"/>
+    </linearGradient>
+    <linearGradient id="glass4" x1="72" y1="72" x2="162" y2="162" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#0F172A" stop-opacity="0.72"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Titanium Dark Squircle -->
+  <rect x="16" y="16" width="224" height="224" rx="52" fill="url(#bg4)"/>
+  <rect x="17.5" y="17.5" width="221" height="221" rx="50.5" fill="none" stroke="#F59E0B" stroke-opacity="0.30" stroke-width="3"/>
+
+  <!-- Subtle Scientific Coordinate Grid -->
+  <g stroke="#FFFFFF" stroke-opacity="0.08" stroke-width="2">
+    <line x1="60" y1="88" x2="196" y2="88"/>
+    <line x1="60" y1="128" x2="196" y2="128"/>
+    <line x1="60" y1="168" x2="196" y2="168"/>
+    <line x1="88" y1="60" x2="88" y2="196"/>
+    <line x1="128" y1="60" x2="128" y2="196"/>
+    <line x1="168" y1="60" x2="168" y2="196"/>
+  </g>
+
+  <!-- Loupe Handle -->
+  <line x1="158" y1="158" x2="198" y2="198" stroke="url(#amber4)" stroke-width="24" stroke-linecap="round"/>
+
+  <!-- Loupe Lens Fill -->
+  <circle cx="116" cy="116" r="56" fill="url(#glass4)"/>
+
+  <!-- Scientific Data Curve & Points inside the Loupe -->
+  <path d="M 78 134 C 92 134 98 100 114 100 C 128 100 132 122 146 92 L 154 84" fill="none" stroke="#38BDF8" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="96" cy="118" r="5.5" fill="#FDE68A"/>
+  <circle cx="114" cy="100" r="6.5" fill="#FBBF24"/>
+  <circle cx="146" cy="92" r="6.5" fill="#34D399"/>
+
+  <!-- Outer Precision Lens Ring -->
+  <circle cx="116" cy="116" r="56" fill="none" stroke="url(#amber4)" stroke-width="14"/>
+  <!-- Inner Crisp Specular Arc -->
+  <path d="M 80 94 A 42 42 0 0 1 114 74" fill="none" stroke="#FFFFFF" stroke-opacity="0.55" stroke-width="4.5" stroke-linecap="round"/>
+</svg>

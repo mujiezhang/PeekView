@@ -1,0 +1,77 @@
+[package]
+name = "peekview"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+readme = "README.md"
+description = "Fast native Windows 10/11 viewer for PDFs (with built-in bidirectional AI translation), images/SVG, Markdown, TXT, and large TSV/CSV files"
+keywords = ["windows", "viewer", "pdf", "svg", "translator"]
+categories = ["gui", "multimedia::images", "visualization"]
+
+[dependencies]
+eframe = { version = "0.37", default-features = false, features = ["glow", "clipboard", "links", "default_fonts"] }
+egui = "0.37"
+winit = "0.30"
+raw-window-handle = "0.6"
+libloading = "0.8"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff"] }
+gif = "0.14"
+zune-jpeg = { version = "0.5", default-features = false, features = ["std"] }
+resvg = "0.50"
+pulldown-cmark = { version = "0.13", default-features = false }
+memmap2 = "0.9"
+memchr = "2"
+encoding_rs = "0.8"
+chardetng = "1"
+natord = "1"
+rfd = "0.18"
+arboard = { version = "3", features = ["image-data"] }
+crossbeam-channel = "0.5"
+parking_lot = "0.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Pipes",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_System_Performance",
+    "Win32_System_ProcessStatus",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Security_Credentials",
+    "Win32_Networking_WinHttp",
+] }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[profile.release.package.png]
+opt-level = 3
+
+[profile.release.package.zune-jpeg]
+opt-level = 3
+
+[profile.release.package.memchr]
+opt-level = 3
+
+[profile.release.package.resvg]
+opt-level = 3
+
+[profile.release.package.tiny-skia]
+opt-level = 3

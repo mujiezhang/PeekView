@@ -1,0 +1,217 @@
+<div align="center">
+  <img src="assets/icons/icon-02-prism-layers.svg" alt="PeekView Logo" width="84" height="84" />
+  <h1>PeekView</h1>
+  <p><strong>极速、轻量的 Windows 10/11 原生本地文件查看器与学术阅读工具（Rust）</strong></p>
+  <p>
+    <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D4?style=flat-square&logo=windows" alt="Windows x64" />
+    <img src="https://img.shields.io/badge/Built%20with-Rust-DEA584?style=flat-square&logo=rust" alt="Rust" />
+    <img src="https://img.shields.io/badge/License-MIT-2EA043?style=flat-square" alt="MIT License" />
+  </p>
+  <p>集 <strong>PDF 科研阅读与划词</strong> · <strong>内置中↔英双向 AI 翻译</strong> · <strong>图片/SVG 矢量图表</strong> · <strong>数十万行 TSV/CSV 表格</strong> · <strong>Markdown / TXT</strong> 于一体，单目录免安装，开箱即用。</p>
+</div>
+
+---
+
+## 快速下载与使用（推荐普通用户）
+
+无需安装 Rust 或任何运行库，下载绿色版压缩包即可直接运行：
+
+1. 前往本仓库右侧的 **[Releases](../../releases)** 页面，下载最新版的 `PeekView-vX.Y.Z-windows-x64.zip`。
+2. 解压到任意常用目录（例如 `D:\Tools\PeekView\`，保持 `peekview.exe` 与 `pdfium.dll` 在同一文件夹内）。
+3. 双击 **`peekview.exe`** 启动，或直接将任意文件（支持一次拖入多个）拖进窗口即可阅读。
+
+### 可选：一键添加到系统右键「打开方式」与「默认应用」
+
+如果你想在资源管理器中右键 PDF / 图片 / SVG / Markdown / CSV / TSV / TXT 时直接看到 **PeekView**（甚至将其设为默认查看器），在解压目录右键空白处打开 PowerShell，运行：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\register_open_with.ps1
+```
+
+- 仅写入当前用户注册表（`HKCU`），**无需管理员权限**，安全无残留。
+- 如需卸载注册项，运行 `powershell -ExecutionPolicy Bypass -File .\unregister_open_with.ps1` 即可完整清理。
+
+---
+
+## 核心特性
+
+### 1. PDF 科研论文阅读（基于原生 PDFium）
+- **极速冷启动与首屏优先**：后台独立线程渲染，打开多页论文秒出首页。
+- **单页 / 双页并排阅读**：一键或按 `1` / `2` 切换单页与双页对照，支持顺/逆时针 90° 旋转。
+- **缩放与旋转不变的精准划词**：支持中英文、公式、单页/双页跨页及旋转后的鼠标拖选、双击选词、三击选行与 `Ctrl+C` 复制。
+- **侧边预览与全文检索**：`Ctrl+B` 切换缩略图与 PDF 书签大纲，`Ctrl+F` 全文搜索高亮跳转，`Ctrl+G` 快速跳页。
+
+### 2. 内置独立双向 AI 翻译（悬停段落 + 划词即译）
+无需安装浏览器扩展或第三方代理进程，完全内置于 PeekView（原生 Windows WinHTTP 实时流式输出 + 128 条 LRU 本地缓存）：
+
+- **默认智能双向互译（`自动 中↔英`）**：
+  - 遇到**英文或其他外文段落**，自动翻译为流畅的**学术简体中文**；
+  - 遇到**中文段落**（即使内嵌 `scRNA-seq`、`TP53`、`CD8+ T`、`p < 0.05` 等英文专业符号），自动翻译为地道的**学术英文**；
+  - 译文浮窗标题栏提供 **一键 `中→英` / `英→中` 翻转按钮**，中英混排段落可随时瞬间切换方向；
+  - 翻译设置支持 4 档策略：`自动 中↔英`（默认）｜`译为中文`｜`译为英文`｜`其他`（自定义任意语种，如 `日本語`、`Français`）。
+- **丝滑的悬停整段翻译**：
+  - **无选区时**：鼠标停在任意 PDF 段落上，**单按一下 `Ctrl`**（完整放开）即可自动识别并高亮整段原文，在段落旁弹出流式译文卡（完全不干扰 `Ctrl+C`、`Ctrl+F`、`Ctrl+W`、`Ctrl+滚轮` 等组合操作）；
+  - **有选区时**：划选任意片段后单按 `Ctrl` 或 `Ctrl+Alt+T` 立即翻译所选文本；
+  - 译文卡支持自由拖拽定位、`跟随` 恢复自动避让原文、`固定` 图钉、展开 `原文`、一键 `重译`、`复制`、拖拉宽窄与卡片内快捷切换模型。
+- **兼容主流大模型与本地模型**：
+  - 内置 5 套一键模板：**OpenAI**、**DeepSeek**、**阿里云 DashScope**、**本地 Ollama**、**LM Studio**，并支持任意 OpenAI-compatible 接口；
+  - 支持 `/models` 自动拉取模型列表与一键「测试连接」；
+  - 本机 / 局域网 / TUN 虚拟网段（如 `127.0.0.1`、`localhost`、`198.18.x.x`）自动直连并绕过系统代理，允许留空 API Key。
+- **本地加密与隐私安全**：
+  - 配置文件保存在 `%APPDATA%\PeekView\translator.json`（仅存接口地址与模型名，不含密钥）；
+  - API Key 加密写入 Windows 系统凭据管理器（`PeekView:translator_api_key:*`），绝不明文落盘。
+
+### 3. 图片与高分辨率科研图表
+- 支持 **PNG、JPEG、WebP、GIF（支持动态播放/暂停）、BMP、TIFF、SVG**。
+- **SVG 矢量动态重绘**：无论放大多少倍均按当前视口实时矢量渲染，科研矢量图放大细节始终锐利无锯齿。
+- **大图分块与智能预取**：超大图 2048px GPU 分块渲染，后台 LRU 预取同目录相邻图片，支持自然排序（`fig1 → fig2 → fig10`）、透明背景棋盘格、`R` 旋转与 `Ctrl+C` 复制图像到剪贴板。
+
+### 4. 超大 TSV / CSV 虚拟化表格
+- `memmap2` 零拷贝内存映射 + `memchr` SIMD 后台分块建索引，**数十万行表达矩阵/数据表秒开即看**（前 512 行立即展示，后台无感续扫全表）。
+- 支持鼠标单击/拖选单元格、`Ctrl+C` 复制、`Ctrl+Shift+C` 含表头复制、`Ctrl+F` 检索与 `Ctrl+G` 跳行。
+
+### 5. Markdown & TXT 文本阅读
+- **Markdown**：默认排版阅读视图（支持标题、表格、代码块、任务列表、本地相对路径图片点击放大），`Ctrl+B` 展开章节目录，`Ctrl+U` 一键切换源码视图。
+- **TXT**：自动检测并无乱码解码 `UTF-8 / UTF-8 BOM / GB18030 / GBK / Big5 / UTF-16`，支持 `Alt+Z` 切换自动换行与搜索高亮。
+
+### 6. 现代多标签、左右分屏与三套全局同步主题
+- **顶部双栏极简布局**：第一行工具操作栏 + 第二行文档标签栏，层次清晰；通过 Windows Named Pipe 实现单实例热打开，双击新文件秒进新标签。
+- **左右分屏对照**：`Ctrl+\` 开启双窗格，例如左侧阅读 PDF 论文、右侧对照 SVG 图表或 TSV 表格。
+- **三套全局同步主题**：`明亮`（Porcelain Studio）/ `护眼`（Warm Linen & Botanical Sage）/ `夜间`（Obsidian Slate）——顶栏、标题栏（DWM）、PDF 纸面色调、文档与译文浮窗同步切换并自动记忆。
+
+---
+
+## 内置翻译配置指南（首次使用 30 秒搞定）
+
+1. 点击工具栏的 **`翻译`** 按钮（或译文卡片右上角的齿轮图标）打开「PeekView 翻译设置」。
+2. 点击右上角 **`+ 新增接口`**，可直接点选常用模板（如 `DeepSeek`、`OpenAI`、`阿里云 DashScope`、`本地 Ollama`、`LM Studio`），或手动输入自定义 `Base URL`。
+3. 填写 **`API Key`**（本机 Ollama / LM Studio 等本地服务可留空）。
+4. 点击 **`获取模型`** 自动拉取可用模型列表，点选你常用的模型（或手动输入模型名）。
+5. 确认 **`翻译方向`**（默认为 **`自动 中↔英`**）和 **`触发快捷键`**（默认为 **`单按 Ctrl`**）。
+6. 点击左下角 **`测试连接`** 验证通畅后，点击 **`保存`**。
+7. 回到任意 PDF 页面，将鼠标悬停在中文或英文段落上，**轻按一下 `Ctrl`** 即可体验实时流式翻译！
+
+---
+
+## 常用快捷键速查
+
+| 作用域 | 快捷键 | 功能说明 |
+| --- | --- | --- |
+| **全局** | `Ctrl+O` / 拖入文件 | 在新标签页中打开本地文件（支持一次多选/拖入多个文件） |
+| **全局** | `Ctrl+Tab` / `Ctrl+Shift+Tab` / `Ctrl+1~9` | 切换下一个 / 上一个 / 第 N 个文件标签页 |
+| **全局** | `Ctrl+\` 或标签栏「左右分屏」 | 开启/退出左右分屏，同时对照查看两个文件 |
+| **全局** | `Alt + 滚轮` / `+` / `-` / `Ctrl+0` | 放大 / 缩小 / 恢复默认比例（所有文件类型通用） |
+| **全局** | `Ctrl + 滚轮` | 左右水平滚动（所有文件类型通用） |
+| **全局** | `Shift + 滚轮` | 上下垂直滚动（所有文件类型通用） |
+| **全局** | `I` 或顶栏三段开关 | 全局切换「明亮 / 护眼 / 夜间」外观并自动记忆 |
+| **全局** | `Ctrl+F` / `Enter` / `Shift+Enter` | 搜索 / 下一个 / 上一个匹配 |
+| **全局** | `F11` / `Esc` | 全屏切换（`Esc` 亦关闭译文卡、设置窗、搜索栏或取消选区） |
+| **全局** | `Ctrl+W` / 中键点击标签 / `Alt+F4` | 关闭当前标签页（仅剩 1 页时立即关闭窗口）/ 直接退出 |
+| **全局** | `Ctrl+Shift+E` | 打开所在文件夹并在资源管理器中定位当前文件 |
+| **翻译** | 单按 `Ctrl`（默认）或 `Ctrl+Alt+T` | 翻译当前选区，或无选区时悬停翻译鼠标所在 PDF 段落（中↔英自动互译） |
+| **图片** | `←` / `→` 或 `PageUp` / `PageDown` | 按自然排序切换同目录上一张 / 下一张图片 |
+| **图片** | `1` / `0` / `F` / 双击 | 原始大小 (100%) / 适应窗口 |
+| **图片** | `Ctrl+C` | 复制当前图片（含 SVG / GIF 当前帧）到剪贴板 |
+| **图片** | `R` / `Shift+R` / `C` / `Space` | 顺/逆时针旋转 90° / 透明棋盘格 / GIF 播放与暂停 |
+| **PDF** | `1` / `2` | 切换「单页」/「双页并排」阅读模式 |
+| **PDF** | `Ctrl+B` | 展开/收起侧边栏（缩略图 + PDF 书签目录） |
+| **PDF** | 鼠标拖选 / 双击 / 三击 / `Ctrl+C` | 选字 / 选词 / 选行 / 复制（单页、双页、旋转均精准对齐） |
+| **PDF** | `W` / `F` / `Ctrl+G` / `R` / `Shift+R` | 适合宽度 / 适合整页 / 跳页 / 顺逆时针旋转 90° |
+| **PDF** | `Space+拖动` 或 中键拖动 | 抓手平移页面 |
+| **Markdown** | `Ctrl+B` / `Ctrl+U` | 展开/收起章节目录 / 切换原文源码（点击内嵌图可放大查看） |
+| **TXT** | `Alt+Z` | 切换自动换行 |
+| **TSV / CSV** | 点击或拖动 + `Ctrl+C` / `Ctrl+Shift+C` | 复制单元格/选区 / 含表头复制；`Ctrl+G` 跳至指定行号 |
+
+---
+
+## 从源码构建（开发者）
+
+### 环境要求
+- **操作系统**：Windows 10 / 11 (x64)
+- **Rust 工具链**：`stable`（已验证 `rustc 1.99+`，同时支持 `x86_64-pc-windows-msvc` 与 `x86_64-pc-windows-gnu`）
+- 仓库已内置 `third_party/pdfium/bin/pdfium.dll`，`build.rs` 会在编译时自动将其复制到输出目录并嵌入原生应用图标，无需手动配置 PDFium。
+
+### 编译、测试与打包
+
+```powershell
+# 1. 克隆仓库
+git clone https://github.com/<你的用户名>/PeekView.git
+cd PeekView
+
+# 2. 运行全部单元测试（含真实中英文 PDF 划词与双向翻译检测测试）
+cargo test
+
+# 3. 编译 Release 版本（自动复制 pdfium.dll 到 target\release\）
+cargo build --release
+
+# 4. 直接运行
+.\target\release\peekview.exe
+.\target\release\peekview.exe "C:\path\to\paper.pdf"
+
+# 5. 一键打包免安装绿色发布包到 release\PeekView-v0.1.0-windows-x64.zip
+powershell -ExecutionPolicy Bypass -File .\scripts\package_release.ps1 -Version v0.1.0 -SkipBuild
+```
+
+### 自动发布（GitHub Actions）
+
+仓库已内置 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) 与 [`.github/workflows/release.yml`](.github/workflows/release.yml)：
+- 每次推送到 `main` 分支自动在 `windows-latest` 上执行 `cargo test` 与 `cargo build --release` 验证。
+- 推送版本标签（例如 `git tag v0.1.0 && git push origin v0.1.0`）或在 Actions 页面手动触发 `Release` 工作流，会自动编译打包绿色版 `.zip` 与 `SHA256SUMS.txt` 并发布到 GitHub Releases。
+
+---
+
+## 项目目录结构
+
+```text
+PeekView/
+├── Cargo.toml
+├── build.rs                       # 自动复制 pdfium.dll 并嵌入 Windows 多分辨率应用图标
+├── assets/icons/                  # 应用图标 (.ico / .rc / SVG 设计源文件)
+├── src/
+│   ├── main.rs                    # 入口：QPC 启动计时、Named Pipe 单实例热打开、并行字体与首屏预加载
+│   ├── app.rs                     # 双层顶栏、多标签管理、左右分屏、搜索栏、状态栏与全局快捷键
+│   ├── theme.rs                   # 明亮 / 护眼 / 夜间三套全局同步设计令牌
+│   ├── ui_kit.rs                  # 统一自绘矢量图标与现代控件库（胶囊按钮、分段控件、标签项等）
+│   ├── settings.rs                # 主题与浮窗偏好持久化 (%APPDATA%\PeekView\settings.json)
+│   ├── ipc.rs                     # Windows Named Pipe 单实例通信与 DWM 深色标题栏
+│   ├── perf.rs                    # 帧率与内存统计
+│   ├── fonts.rs                   # 并行加载 Windows 系统字体 (Segoe UI / 微软雅黑 / Consolas)
+│   ├── encoding.rs                # UTF-8 / BOM / GB18030 / GBK / Big5 / UTF-16 自动检测解码
+│   ├── file_kind.rs               # 文件类型识别与同目录自然排序
+│   ├── pdf_ffi.rs                 # PDFium 动态 FFI 封装 (libloading)
+│   ├── translator/
+│   │   ├── mod.rs                 # 悬浮流式译文卡、一键中↔英翻转、快捷模型切换与翻译设置窗
+│   │   ├── config.rs              # 独立翻译配置、中英自动语言检测、学术中/英文系统提示词与多接口管理
+│   │   ├── client.rs              # 零依赖原生 WinHTTP SSE 流式客户端、本机直连绕代理与 LRU 缓存
+│   │   ├── cred.rs                # Windows 凭据管理器加密读写 (PeekView:translator_api_key:*)
+│   │   └── hotkey.rs              # 原生 Win32 WndProc 子类化监听单按 Ctrl 与 Ctrl+Alt+T（零全局钩子）
+│   └── viewer/
+│       ├── pdf.rs                 # PDF 渲染、单/双页、精准划词、段落命中高亮与全文检索
+│       ├── image.rs               # 图片 / GIF / SVG 矢量重绘、2048px GPU 分块与 LRU 邻近预取
+│       ├── table.rs               # 大 TSV/CSV 内存映射虚拟化表格与 SIMD 后台索引
+│       ├── text.rs                # 大 TXT 流式查看与自动换行
+│       └── markdown.rs            # Markdown 富文本阅读视图、目录大纲与原文切换
+├── third_party/pdfium/            # PDFium Windows x64 预编译库与开源许可文件
+├── scripts/
+│   ├── register_open_with.ps1     # 注册到右键「打开方式」与「默认应用」（HKCU，免管理员）
+│   ├── unregister_open_with.ps1   # 完整移除系统注册项
+│   └── package_release.ps1        # 一键打包绿色版 Release ZIP 与 SHA256 校验文件
+└── .github/workflows/             # CI 测试与 Tag 自动发布工作流
+```
+
+---
+
+## 数据存储与隐私说明
+
+PeekView 是一款完全本地运行的桌面软件，**不含任何遥测、统计或广告**：
+- 界面偏好（主题、译文卡宽度与位置）：`%APPDATA%\PeekView\settings.json`
+- 翻译接口列表与常用模型（不含密钥）：`%APPDATA%\PeekView\translator.json`
+- 翻译 API Key：加密保存在 **Windows 凭据管理器**（凭据名 `PeekView:translator_api_key*`）
+- 仅在你主动触发翻译、获取模型或测试连接时，向你自行配置的大模型接口发送对应段落文本。
+
+---
+
+## 开源协议与致谢
+
+- 本项目源码采用 **[MIT License](LICENSE)** 开源。
+- PDF 渲染引擎基于 **[PDFium](https://pdfium.googlesource.com/pdfium/)**（使用 [bblanchon/pdfium-binaries](https://github.com/bblanchon/pdfium-binaries) 预编译库），详细第三方许可请参见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bg3" x1="16" y1="16" x2="240" y2="240" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="55%" stop-color="#0284C7"/>
+      <stop offset="100%" stop-color="#06B6D4"/>
+    </linearGradient>
+    <linearGradient id="pMark" x1="74" y1="58" x2="188" y2="198" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#E0F2FE"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Vibrant Electric Squircle -->
+  <rect x="16" y="16" width="224" height="224" rx="52" fill="url(#bg3)"/>
+  <rect x="17.5" y="17.5" width="221" height="221" rx="50.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.32" stroke-width="3"/>
+
+  <!-- Subtle Viewfinder Corners -->
+  <g stroke="#FFFFFF" stroke-opacity="0.32" stroke-width="7" stroke-linecap="round" fill="none">
+    <path d="M 48 76 V 56 C 48 51.6 51.6 48 56 48 H 76"/>
+    <path d="M 180 48 H 200 C 204.4 48 208 51.6 208 56 V 76"/>
+    <path d="M 208 180 V 200 C 208 204.4 204.4 208 200 208 H 180"/>
+    <path d="M 76 208 H 56 C 51.6 208 48 204.4 48 200 V 180"/>
+  </g>
+
+  <!-- Bold Geometric "P" Monogram with Optical Aperture Bowl -->
+  <path d="M 78 62 H 140 C 170.9 62 194 84.1 194 113 C 194 141.9 170.9 164 140 164 H 108 V 192 C 108 197.5 103.5 202 98 202 H 84 C 78.5 202 74 197.5 74 192 V 66 C 74 63.8 75.8 62 78 62 Z M 108 92 V 134 H 138 C 151.8 134 162 124.8 162 113 C 162 101.2 151.8 92 138 92 Z" fill="url(#pMark)" fill-rule="evenodd"/>
+
+  <!-- Precision Focus Dot inside the P Bowl -->
+  <circle cx="136" cy="113" r="11" fill="#0369A1"/>
+  <circle cx="136" cy="113" r="5" fill="#38BDF8"/>
+</svg>

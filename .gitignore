@@ -1,0 +1,28 @@
+# Rust build artifacts
+/target/
+
+# Locally packaged binaries & release archives (distributed via GitHub Releases)
+/dist/
+/release/
+*.zip
+*.7z
+
+# Large synthetic benchmark dataset & duplicate archive
+/test_assets/expression_300k.tsv
+/third_party/pdfium/pdfium-win-x64.tgz
+
+# Local runtime fallback configs & temporary files
+peekview_settings.json
+peekview_translator.json
+/pi-tmp/
+*.log
+*.tmp
+
+# OS & editor metadata
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo

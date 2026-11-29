@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bg5" x1="16" y1="16" x2="240" y2="240" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#E2E8F0"/>
+    </linearGradient>
+    <linearGradient id="wingA" x1="56" y1="56" x2="196" y2="156" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4F46E5"/>
+      <stop offset="100%" stop-color="#0EA5E9"/>
+    </linearGradient>
+    <linearGradient id="wingB" x1="94" y1="116" x2="204" y2="204" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0EA5E9"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+    <linearGradient id="foldShade" x1="110" y1="116" x2="142" y2="178" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E3A8A"/>
+      <stop offset="100%" stop-color="#0369A1"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Crisp Light Pearl Squircle (pops sharply on Windows 11 dark taskbar!) -->
+  <rect x="16" y="16" width="224" height="224" rx="52" fill="url(#bg5)"/>
+  <rect x="17.5" y="17.5" width="221" height="221" rx="50.5" fill="none" stroke="#CBD5E1" stroke-width="3"/>
+
+  <!-- Subtle Framing Brackets -->
+  <g stroke="#94A3B8" stroke-opacity="0.42" stroke-width="6" stroke-linecap="round" fill="none">
+    <path d="M 52 84 V 60 C 52 55.6 55.6 52 60 52 H 84"/>
+    <path d="M 204 172 V 196 C 204 200.4 200.4 204 196 204 H 172"/>
+  </g>
+
+  <!-- Swift Origami / Paper-Plane Wing (Speed + Instant Preview) -->
+  <!-- Upper Main Wing -->
+  <path d="M 56 122 L 198 62 C 203 60 207 64 205 69 L 116 144 Z" fill="url(#wingA)"/>
+  <!-- Inner Origami Fold Shadow -->
+  <path d="M 116 144 L 205 69 L 136 164 L 116 196 Z" fill="url(#foldShade)" opacity="0.88"/>
+  <!-- Lower Speed Wing -->
+  <path d="M 116 144 L 205 69 L 172 194 C 170 200 163 202 158 198 L 116 144 Z" fill="url(#wingB)"/>
+
+  <!-- Highlight Sparkle -->
+  <circle cx="88" cy="176" r="10" fill="#4F46E5" opacity="0.16"/>
+  <circle cx="88" cy="176" r="5" fill="#4F46E5"/>
+</svg>
