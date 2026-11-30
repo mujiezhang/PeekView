@@ -4,7 +4,8 @@ $ErrorActionPreference = "SilentlyContinue"
 $progId = "PeekView.File"
 $exts = @(
     ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff", ".svg",
-    ".pdf", ".md", ".markdown", ".tsv", ".csv", ".txt"
+    ".pdf", ".xlsx", ".xlsm", ".xlsb", ".xls", ".ods", ".docx", ".doc", ".pptx", ".ppt",
+    ".md", ".markdown", ".tsv", ".csv", ".txt"
 )
 
 foreach ($path in @(

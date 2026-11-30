@@ -200,15 +200,17 @@ impl AppTheme {
 
         ctx.set_visuals(visuals);
 
-        // Refine global spacing & subtle floating scrollbars across both light & dark themes
+        // Always-visible, easy-to-grab desktop scrollbars across all ScrollArea panels & text views
         for egui_theme in [egui::Theme::Light, egui::Theme::Dark] {
             ctx.style_mut_of(egui_theme, |style| {
                 style.spacing.button_padding = egui::vec2(8.0, 4.0);
                 style.spacing.item_spacing = egui::vec2(6.0, 6.0);
-                style.spacing.scroll.floating = true;
-                style.spacing.scroll.bar_width = 7.0;
-                style.spacing.scroll.floating_width = 5.0;
-                style.spacing.scroll.handle_min_length = 28.0;
+                style.spacing.scroll.floating = false;
+                style.spacing.scroll.bar_width = 11.0;
+                style.spacing.scroll.floating_width = 10.0;
+                style.spacing.scroll.handle_min_length = 32.0;
+                style.spacing.scroll.bar_inner_margin = 2.0;
+                style.spacing.scroll.bar_outer_margin = 2.0;
                 style.interaction.tooltip_delay = 0.35;
             });
         }

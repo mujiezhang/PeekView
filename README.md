@@ -8,7 +8,7 @@
     <img src="https://img.shields.io/badge/Built%20with-Rust-DEA584?style=flat-square&logo=rust" alt="Rust" />
     <img src="https://img.shields.io/badge/License-MIT-2EA043?style=flat-square" alt="MIT License" />
   </p>
-  <p>集 <strong>PDF 科研阅读与划词</strong> · <strong>内置中↔英双向 AI 翻译</strong> · <strong>图片/SVG 矢量图表</strong> · <strong>数十万行 TSV/CSV 表格</strong> · <strong>Markdown / TXT</strong> 于一体，单目录免安装，开箱即用。</p>
+  <p>集 <strong>PDF 科研阅读与划词</strong> · <strong>内置中↔英双向 AI 翻译</strong> · <strong>图片/SVG 矢量图表</strong> · <strong>Excel / Word / PPTX 轻量预览</strong> · <strong>数十万行 TSV/CSV 表格</strong> · <strong>Markdown / TXT</strong> 于一体，单目录免安装，开箱即用。</p>
 </div>
 
 ---
@@ -67,15 +67,28 @@ powershell -ExecutionPolicy Bypass -File .\register_open_with.ps1
 - **SVG 矢量动态重绘**：无论放大多少倍均按当前视口实时矢量渲染，科研矢量图放大细节始终锐利无锯齿。
 - **大图分块与智能预取**：超大图 2048px GPU 分块渲染，后台 LRU 预取同目录相邻图片，支持自然排序（`fig1 → fig2 → fig10`）、透明背景棋盘格、`R` 旋转与 `Ctrl+C` 复制图像到剪贴板。
 
-### 4. 超大 TSV / CSV 虚拟化表格
+### 4. 纯 Rust 极速高保真 Office 文档查看（PowerPoint / Word / Excel）
+- **PowerPoint（`.pptx` / `.ppt`）— 内置 DeckCraft 引擎毫秒秒开**：
+  - 采用纯 Rust **[DeckCraft](https://github.com/storytold/deckcraft)** 引擎（无需启动本机 PowerPoint / WPS，**几百毫秒直接渲染出首页**），完整支持幻灯片母版、版式模板、主题配色、渐变与阴影、图表、表格、SmartArt、内嵌图片/矢量图与中英文 HarfRust 精准排版；幻灯片始终保持 100% 原色呈现，支持 2K/4K 原生 HiDPI 锐利渲染。
+  - **全屏幻灯片放映（`F5` 从头 / `Shift+F5` 从当前页）**：纯黑影院级铺满全屏，左下角悬停柔和浮现半透明控制条（含计时器、翻页与退出），内置**红色激光笔轨迹（`L`）**、**黑屏/白屏暂停（`B` / `W`）**、**网格概览跳转（`G`）**、**可拖动演讲者备注浮窗（`S`）**及数字键直跳页码。
+  - 支持多列**幻灯片概览网格（`G`）**、**导出 2560px 高清 PNG**、可拖拽进度/平移滑动条、左侧缩略图导航（`Ctrl+B`）、演讲者备注栏、鼠标划词复制（`Ctrl+C`）、点击超链接、全文搜索高亮（`Ctrl+F`）及**鼠标悬停单按 `Ctrl` 学术双向翻译**。
+- **Word（`.docx` / `.doc`）— 内置 WordCraft 分页排版引擎**：
+  - 采用纯 Rust **[WordCraft](https://github.com/storytold/wordcraft)** 引擎（后台解析、完整分页排版与 `vello_cpu` 高速渲染，无需等待本机 Word/WPS，可直接阅读被占用的文档），保留页眉页脚、学术稿件行号、脚注、表格、公式、内嵌图片与中英文字体。
+  - 支持**修订与批注气球切换**、**文档字数/汉字/段落/表格/图片统计弹窗**、独立可拖动纵横滑动条（带页码气泡）、单/双页并排对照（`1` / `2`）、适合宽度/整页（`W` / `F`）、左侧目录与页面缩略图（`Ctrl+B`）、导出当前页高清 PNG、原生护眼/夜间纸面主题（保留彩图原色）、精准划词复制（`Ctrl+C`）、全文搜索（`Ctrl+F`）与**悬停单按 `Ctrl` 学术双向翻译**。
+  - Word 与 PowerPoint 顶栏均保留**一键「原版对照」**按钮，按需可调用本机 Office / WPS 导出 PDF 缓存对照，随时一键切回极速引擎。
+- **Excel / ODS（`.xlsx` / `.xlsm` / `.xlsb` / `.xls` / `.ods`）— 内置 GridCraft 引擎**：
+  - 采用纯 Rust **[GridCraft](https://github.com/storytold/gridcraft)** 解析器，真实还原工作表单元格背景/主题色与深浅调色、字体颜色/加粗/字号、边框、对齐方式、精准 Excel 数字/货币/日期/百分比格式（`gridcraft-numfmt`）、合并单元格、真实列宽行高、首行冻结与工作表标签色。
+  - 支持**点击列标题数值/自然排序（`▲`/`▼`）**、**实时关键词/指定列筛选栏**、**一键冻结/取消冻结首行**、**自适应列宽（含双击列边界）**、**状态栏实时选区求和/均值/计数统计**、**按当前排序与筛选结果导出 UTF-8 CSV/TSV**、方向键单元格导航、底部多 Sheet 切换、上方公式预览条、可顺滑拖动横纵滑动条（带行列指示气泡）、`Ctrl+C` / `Ctrl+Shift+C` 含首行复制、`Ctrl+F` 搜索与 `Ctrl+G` 跳行。
+
+### 5. 超大 TSV / CSV 虚拟化表格
 - `memmap2` 零拷贝内存映射 + `memchr` SIMD 后台分块建索引，**数十万行表达矩阵/数据表秒开即看**（前 512 行立即展示，后台无感续扫全表）。
 - 支持鼠标单击/拖选单元格、`Ctrl+C` 复制、`Ctrl+Shift+C` 含表头复制、`Ctrl+F` 检索与 `Ctrl+G` 跳行。
 
-### 5. Markdown & TXT 文本阅读
+### 6. Markdown & TXT 文本阅读
 - **Markdown**：默认排版阅读视图（支持标题、表格、代码块、任务列表、本地相对路径图片点击放大），`Ctrl+B` 展开章节目录，`Ctrl+U` 一键切换源码视图。
 - **TXT**：自动检测并无乱码解码 `UTF-8 / UTF-8 BOM / GB18030 / GBK / Big5 / UTF-16`，支持 `Alt+Z` 切换自动换行与搜索高亮。
 
-### 6. 现代多标签、左右分屏与三套全局同步主题
+### 7. 现代多标签、左右分屏与三套全局同步主题
 - **顶部双栏极简布局**：第一行工具操作栏 + 第二行文档标签栏，层次清晰；通过 Windows Named Pipe 实现单实例热打开，双击新文件秒进新标签。
 - **左右分屏对照**：`Ctrl+\` 开启双窗格，例如左侧阅读 PDF 论文、右侧对照 SVG 图表或 TSV 表格。
 - **三套全局同步主题**：`明亮`（Porcelain Studio）/ `护眼`（Warm Linen & Botanical Sage）/ `夜间`（Obsidian Slate）——顶栏、标题栏（DWM）、PDF 纸面色调、文档与译文浮窗同步切换并自动记忆。
@@ -132,6 +145,9 @@ PeekView 不内置任何 API Key，也不绑定特定收费服务；使用内置
 | **Markdown** | `Ctrl+B` / `Ctrl+U` | 展开/收起章节目录 / 切换原文源码（点击内嵌图可放大查看） |
 | **TXT** | `Alt+Z` | 切换自动换行 |
 | **TSV / CSV** | 点击或拖动 + `Ctrl+C` / `Ctrl+Shift+C` | 复制单元格/选区 / 含表头复制；`Ctrl+G` 跳至指定行号 |
+| **Excel / ODS** | 点击列标题 · 方向键 · `Ctrl+A` / `Ctrl+C` / `Ctrl+Shift+C` / `Ctrl+G` | 列排序 / 实时筛选 / 冻结首行 / 自适应列宽 / 选区统计 / 导出 CSV / 多 Sheet 切换 / `Ctrl+F` 搜索 |
+| **Word (.docx / .doc)** | `1`/`2` · `Ctrl+B` · `W`/`F` · `Ctrl+G` · 划词 `Ctrl+C` | 单/双页模式 / 目录与缩略图 / 修订与批注 / 字数统计 / 导出 PNG / 划词复制与悬停单按 `Ctrl` 翻译 |
+| **PowerPoint (.pptx / .ppt)** | `F5` / `Shift+F5` · `G` · `L`/`B`/`W`/`S` · `←`/`→`/`Space` | 全屏放映（激光笔/黑屏/白屏/备注浮窗）/ 网格概览 / 导出 PNG / 划词复制 / 悬停单按 `Ctrl` 翻译 / `Ctrl+F` 检索 |
 
 ---
 
@@ -199,6 +215,10 @@ PeekView/
 │   └── viewer/
 │       ├── pdf.rs                 # PDF 渲染、单/双页、精准划词、段落命中高亮与全文检索
 │       ├── image.rs               # 图片 / GIF / SVG 矢量重绘、2048px GPU 分块与 LRU 邻近预取
+│       ├── office.rs              # Office 统一视图壳（默认 WordCraft/DeckCraft 极速引擎 + 可选原版导出对照）
+│       ├── spreadsheet.rs         # 纯 Rust Excel / ODS 多工作表查看器 (GridCraft：样式/合并单元格/数字格式)
+│       ├── word.rs                # 纯 Rust Word (.docx/.doc) 分页排版与高亮划词阅读器 (WordCraft + vello_cpu)
+│       ├── slides.rs              # 纯 Rust PowerPoint (.pptx/.ppt) 母版模板与高 DPI 幻灯片查看器 (DeckCraft)
 │       ├── table.rs               # 大 TSV/CSV 内存映射虚拟化表格与 SIMD 后台索引
 │       ├── text.rs                # 大 TXT 流式查看与自动换行
 │       └── markdown.rs            # Markdown 富文本阅读视图、目录大纲与原文切换
@@ -227,4 +247,4 @@ PeekView 是一款完全本地运行的桌面软件，**不含任何遥测、统
 - **开源协议**：本项目源码采用 **[MIT License](LICENSE)** 开源。
 - **开源项目参考**：本项目在启动速度优化、快速文件切换、以鼠标为中心的缩放交互以及极简窗口布局等方面，参考了 **[ImageGlass](https://github.com/d2phap/ImageGlass)**、**[Winc](https://github.com/DEEIX-AI/Winc)** 等优秀开源软件及成熟社区实践，特此致谢。
 - **AI 协作开发**：本项目基于 **Gemini 4 Neon** 完成。
-- **底层引擎与依赖**：PDF 渲染引擎基于 **[PDFium](https://pdfium.googlesource.com/pdfium/)**（使用 [bblanchon/pdfium-binaries](https://github.com/bblanchon/pdfium-binaries) 预编译库），完整第三方开源组件许可请参见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+- **底层引擎与依赖**：PDF 渲染基于 **[PDFium](https://pdfium.googlesource.com/pdfium/)**（[bblanchon/pdfium-binaries](https://github.com/bblanchon/pdfium-binaries)）；纯 Rust Office 引擎基于 **[DeckCraft](https://github.com/storytold/deckcraft)**、**[WordCraft](https://github.com/storytold/wordcraft)** 与 **[GridCraft](https://github.com/storytold/gridcraft)**（MIT OR Apache-2.0），完整第三方开源组件许可请参见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

@@ -52,6 +52,13 @@ pub enum Icon {
     Pin,
     Grip,
     Check,
+    Play,
+    Grid,
+    Download,
+    Filter,
+    Info,
+    Markup,
+    Freeze,
 }
 
 /// Paint a crisp, pixel-balanced 14–16px geometric vector icon centered at `c`.
@@ -599,6 +606,116 @@ pub fn draw_icon(painter: &Painter, c: Pos2, size: f32, icon: Icon, color: Color
             );
             painter.line_segment(
                 [Pos2::new(c.x - r * 0.72, c.y + r * 0.72), Pos2::new(c.x - r * 0.30, c.y + r * 0.30)],
+                thin,
+            );
+        }
+        Icon::Play => {
+            // Crisp right-pointing filled play triangle (for PPT slideshow presentation)
+            let pts = vec![
+                Pos2::new(c.x - r * 0.42, c.y - r * 0.64),
+                Pos2::new(c.x + r * 0.66, c.y),
+                Pos2::new(c.x - r * 0.42, c.y + r * 0.64),
+            ];
+            painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+        }
+        Icon::Grid => {
+            // 2x2 crisp slide-sorter grid
+            let gap = r * 0.16;
+            let cell = r * 0.54;
+            for (dx, dy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                let cx = c.x + dx * (cell * 0.5 + gap * 0.5);
+                let cy = c.y + dy * (cell * 0.5 + gap * 0.5);
+                let rr = Rect::from_center_size(Pos2::new(cx, cy), Vec2::splat(cell));
+                painter.rect_stroke(rr, CornerRadius::same(2), thin, StrokeKind::Inside);
+            }
+        }
+        Icon::Download => {
+            // Downward arrow into clean tray
+            painter.line_segment(
+                [Pos2::new(c.x, c.y - r * 0.68), Pos2::new(c.x, c.y + r * 0.24)],
+                st,
+            );
+            painter.add(egui::Shape::line(
+                vec![
+                    Pos2::new(c.x - r * 0.36, c.y - r * 0.08),
+                    Pos2::new(c.x, c.y + r * 0.28),
+                    Pos2::new(c.x + r * 0.36, c.y - r * 0.08),
+                ],
+                st,
+            ));
+            painter.add(egui::Shape::line(
+                vec![
+                    Pos2::new(c.x - r * 0.64, c.y + r * 0.34),
+                    Pos2::new(c.x - r * 0.64, c.y + r * 0.68),
+                    Pos2::new(c.x + r * 0.64, c.y + r * 0.68),
+                    Pos2::new(c.x + r * 0.64, c.y + r * 0.34),
+                ],
+                st,
+            ));
+        }
+        Icon::Filter => {
+            // Minimal geometric funnel
+            painter.add(egui::Shape::line(
+                vec![
+                    Pos2::new(c.x - r * 0.68, c.y - r * 0.56),
+                    Pos2::new(c.x + r * 0.68, c.y - r * 0.56),
+                    Pos2::new(c.x + r * 0.16, c.y + r * 0.06),
+                    Pos2::new(c.x + r * 0.16, c.y + r * 0.66),
+                    Pos2::new(c.x - r * 0.16, c.y + r * 0.46),
+                    Pos2::new(c.x - r * 0.16, c.y + r * 0.06),
+                    Pos2::new(c.x - r * 0.68, c.y - r * 0.56),
+                ],
+                thin,
+            ));
+        }
+        Icon::Info => {
+            // Circle with subtle `i`
+            painter.circle_stroke(c, r * 0.72, st);
+            painter.circle_filled(Pos2::new(c.x, c.y - r * 0.30), (r * 0.13).max(1.1), color);
+            painter.line_segment(
+                [Pos2::new(c.x, c.y - r * 0.04), Pos2::new(c.x, c.y + r * 0.38)],
+                st,
+            );
+        }
+        Icon::Markup => {
+            // Review comment / revision callout bubble
+            let box_r = Rect::from_min_max(
+                Pos2::new(c.x - r * 0.72, c.y - r * 0.62),
+                Pos2::new(c.x + r * 0.72, c.y + r * 0.36),
+            );
+            painter.rect_stroke(box_r, CornerRadius::same(2), thin, StrokeKind::Inside);
+            painter.add(egui::Shape::line(
+                vec![
+                    Pos2::new(c.x - r * 0.32, c.y + r * 0.36),
+                    Pos2::new(c.x - r * 0.48, c.y + r * 0.70),
+                    Pos2::new(c.x + r * 0.04, c.y + r * 0.36),
+                ],
+                thin,
+            ));
+            painter.line_segment(
+                [Pos2::new(c.x - r * 0.40, c.y - r * 0.24), Pos2::new(c.x + r * 0.40, c.y - r * 0.24)],
+                thin,
+            );
+            painter.line_segment(
+                [Pos2::new(c.x - r * 0.40, c.y + r * 0.06), Pos2::new(c.x + r * 0.20, c.y + r * 0.06)],
+                thin,
+            );
+        }
+        Icon::Freeze => {
+            // Spreadsheet with emphasized frozen top header bar
+            let outer = Rect::from_center_size(c, Vec2::new(r * 1.44, r * 1.36));
+            let top_band = Rect::from_min_max(
+                outer.min,
+                Pos2::new(outer.max.x, outer.min.y + outer.height() * 0.34),
+            );
+            painter.rect_filled(top_band, CornerRadius::same(1), color.gamma_multiply(0.35));
+            painter.rect_stroke(outer, CornerRadius::same(2), thin, StrokeKind::Inside);
+            painter.line_segment(
+                [Pos2::new(outer.min.x, top_band.max.y), Pos2::new(outer.max.x, top_band.max.y)],
+                st,
+            );
+            painter.line_segment(
+                [Pos2::new(c.x, top_band.max.y), Pos2::new(c.x, outer.max.y)],
                 thin,
             );
         }

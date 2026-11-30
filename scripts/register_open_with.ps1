@@ -29,7 +29,8 @@ if ([string]::IsNullOrWhiteSpace($ExePath) -or -not (Test-Path $ExePath)) {
 $resolved = (Resolve-Path $ExePath).Path
 $exts = @(
     ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff", ".svg",
-    ".pdf", ".md", ".markdown", ".tsv", ".csv", ".txt"
+    ".pdf", ".xlsx", ".xlsm", ".xlsb", ".xls", ".ods", ".docx", ".doc", ".pptx", ".ppt",
+    ".md", ".markdown", ".tsv", ".csv", ".txt"
 )
 
 # 1. Applications\peekview.exe (used by Explorer "打开方式")
@@ -56,7 +57,7 @@ $capKey = "HKCU:\Software\PeekView\Capabilities"
 $assocKey = "$capKey\FileAssociations"
 New-Item -Path $assocKey -Force | Out-Null
 Set-ItemProperty -Path $capKey -Name "ApplicationName" -Value "PeekView"
-Set-ItemProperty -Path $capKey -Name "ApplicationDescription" -Value "轻量、丝滑的本地文件查看器（支持 PDF、内置双向翻译、图片/SVG、Markdown、TSV/CSV、TXT）"
+Set-ItemProperty -Path $capKey -Name "ApplicationDescription" -Value "轻量、丝滑的本地文件查看器（支持 PDF、内置双向翻译、图片/SVG、Excel/Word/PPTX、Markdown、TSV/CSV、TXT）"
 
 New-Item -Path "HKCU:\Software\RegisteredApplications" -Force | Out-Null
 Set-ItemProperty -Path "HKCU:\Software\RegisteredApplications" -Name "PeekView" -Value "Software\PeekView\Capabilities"

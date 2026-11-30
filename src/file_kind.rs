@@ -11,6 +11,9 @@ pub enum FileKind {
     Pdf,
     Markdown,
     Table { delimiter: u8 },
+    Spreadsheet,
+    Word,
+    Slides,
     Text,
 }
 
@@ -22,6 +25,9 @@ impl FileKind {
             FileKind::Markdown => "MD",
             FileKind::Table { delimiter: b'\t' } => "TSV",
             FileKind::Table { .. } => "CSV",
+            FileKind::Spreadsheet => "XLS",
+            FileKind::Word => "DOCX",
+            FileKind::Slides => "PPTX",
             FileKind::Text => "TXT",
         }
     }
@@ -41,6 +47,9 @@ impl FileKind {
             "md" | "markdown" | "mdown" | "mkd" => return FileKind::Markdown,
             "tsv" | "tab" => return FileKind::Table { delimiter: b'\t' },
             "csv" => return FileKind::Table { delimiter: b',' },
+            "xlsx" | "xlsm" | "xlsb" | "xls" | "ods" => return FileKind::Spreadsheet,
+            "docx" | "doc" => return FileKind::Word,
+            "pptx" | "ppt" => return FileKind::Slides,
             "txt" | "log" | "json" | "yaml" | "yml" | "toml" | "xml" | "ini" | "cfg"
             | "rs" | "py" | "r" | "sh" | "ps1" | "c" | "cpp" | "h" | "hpp" | "js" | "ts"
             | "css" | "html" | "sql" | "bed" | "gff" | "gtf" | "vcf" | "sam" => {

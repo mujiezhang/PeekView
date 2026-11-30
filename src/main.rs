@@ -11,6 +11,7 @@ mod encoding;
 mod file_kind;
 mod fonts;
 mod ipc;
+mod office_bridge;
 mod pdf_ffi;
 mod perf;
 mod settings;
@@ -78,6 +79,12 @@ fn parse_cli() -> CliArgs {
 }
 
 fn main() {
+    // Isolated native Office/WPS/LibreOffice COM worker subprocess (`--office-convert`):
+    // exits immediately without touching IPC, fonts, or creating any GUI window.
+    if let Some(code) = office_bridge::maybe_run_worker_from_args() {
+        std::process::exit(code);
+    }
+
     let process_start_qpc = qpc_now();
     let cli = parse_cli();
 

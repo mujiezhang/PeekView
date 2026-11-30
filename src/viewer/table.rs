@@ -157,6 +157,8 @@ pub struct TableViewer {
     target_scroll_y: f32,
     scroll_x: f32,
     target_scroll_x: f32,
+    dragging_hscroll: Option<f32>,
+    dragging_vscroll: Option<f32>,
     last_viewport: Rect,
 
     // Selection state
@@ -209,6 +211,8 @@ impl TableViewer {
             target_scroll_y: 0.0,
             scroll_x: 0.0,
             target_scroll_x: 0.0,
+            dragging_hscroll: None,
+            dragging_vscroll: None,
             last_viewport: Rect::NOTHING,
             sel_anchor: None,
             sel_focus: None,
@@ -887,11 +891,166 @@ impl TableViewer {
         let total_w = self.total_cols_width();
         let max_x = (total_w - cells_rect.width()).max(0.0);
 
-        let response = ui.allocate_rect(rect, Sense::click_and_drag());
+        let vtrack = Rect::from_min_max(
+            Pos2::new(rect.max.x - sb_size, cells_rect.min.y),
+            Pos2::new(rect.max.x, cells_rect.max.y),
+        );
+        let htrack = Rect::from_min_max(
+            Pos2::new(cells_rect.min.x, rect.max.y - sb_size),
+            Pos2::new(cells_rect.max.x, rect.max.y),
+        );
+
+        let response = ui.allocate_rect(cells_rect, Sense::click_and_drag());
+        if max_y > 1.0 {
+            let _ = ui.allocate_rect(vtrack, Sense::hover());
+        }
+        if max_x > 1.0 {
+            let _ = ui.allocate_rect(htrack, Sense::hover());
+        }
         let mut animating = false;
 
+        let (hover_pos, interact_pos, primary_pressed, primary_down) = ui.input(|i| {
+            (
+                i.pointer.hover_pos(),
+                i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()),
+                i.pointer.primary_pressed(),
+                i.pointer.primary_down(),
+            )
+        });
+        let mut hovering_vscroll = false;
+        let mut hovering_hscroll = false;
+
+        if max_y > 1.0 && vtrack.height() > 24.0 {
+            let pad = 2.0;
+            let usable_h = (vtrack.height() - pad * 2.0).max(1.0);
+            let thumb_h = ((cells_rect.height() / total_h.max(1.0)) * usable_h)
+                .clamp(28.0, usable_h);
+            let travel = (usable_h - thumb_h).max(0.0);
+            let thumb_y = vtrack.min.y + pad + (self.scroll_y / max_y).clamp(0.0, 1.0) * travel;
+            let vthumb = Rect::from_min_size(
+                Pos2::new(vtrack.min.x + 2.0, thumb_y),
+                Vec2::new((sb_size - 4.0).max(4.0), thumb_h),
+            );
+            if self.dragging_vscroll.is_none()
+                && self.dragging_hscroll.is_none()
+                && self.resizing_col.is_none()
+            {
+                if let Some(p) = hover_pos {
+                    if vtrack.contains(p) {
+                        hovering_vscroll = true;
+                        ui.set_cursor_icon(CursorIcon::PointingHand);
+                        if primary_pressed {
+                            if vthumb.contains(p) {
+                                self.dragging_vscroll = Some(p.y - thumb_y);
+                            } else {
+                                let grab = thumb_h * 0.5;
+                                let f = if travel > 0.5 {
+                                    ((p.y - grab - (vtrack.min.y + pad)) / travel).clamp(0.0, 1.0)
+                                } else {
+                                    0.0
+                                };
+                                self.scroll_y = f * max_y;
+                                self.target_scroll_y = self.scroll_y;
+                                self.dragging_vscroll = Some(grab);
+                                animating = true;
+                                ctx.request_repaint();
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(grab) = self.dragging_vscroll {
+                hovering_vscroll = true;
+                ui.set_cursor_icon(CursorIcon::Grabbing);
+                if primary_down {
+                    if let Some(p) = interact_pos {
+                        let f = if travel > 0.5 {
+                            ((p.y - grab - (vtrack.min.y + pad)) / travel).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        self.scroll_y = f * max_y;
+                        self.target_scroll_y = self.scroll_y;
+                        animating = true;
+                        ctx.request_repaint();
+                    }
+                } else {
+                    self.dragging_vscroll = None;
+                }
+            }
+        } else {
+            self.dragging_vscroll = None;
+        }
+
+        if max_x > 1.0 && htrack.width() > 36.0 {
+            let pad = 2.0;
+            let usable_w = (htrack.width() - pad * 2.0).max(1.0);
+            let thumb_w = ((cells_rect.width() / total_w.max(1.0)) * usable_w)
+                .clamp(36.0, usable_w);
+            let travel = (usable_w - thumb_w).max(0.0);
+            let thumb_x = htrack.min.x + pad + (self.scroll_x / max_x).clamp(0.0, 1.0) * travel;
+            let hthumb = Rect::from_min_size(
+                Pos2::new(thumb_x, htrack.min.y + 2.0),
+                Vec2::new(thumb_w, (sb_size - 4.0).max(4.0)),
+            );
+            if self.dragging_hscroll.is_none()
+                && self.dragging_vscroll.is_none()
+                && self.resizing_col.is_none()
+            {
+                if let Some(p) = hover_pos {
+                    if htrack.contains(p) {
+                        hovering_hscroll = true;
+                        ui.set_cursor_icon(CursorIcon::PointingHand);
+                        if primary_pressed {
+                            if hthumb.contains(p) {
+                                self.dragging_hscroll = Some(p.x - thumb_x);
+                            } else {
+                                let grab = thumb_w * 0.5;
+                                let f = if travel > 0.5 {
+                                    ((p.x - grab - (htrack.min.x + pad)) / travel).clamp(0.0, 1.0)
+                                } else {
+                                    0.0
+                                };
+                                self.scroll_x = f * max_x;
+                                self.target_scroll_x = self.scroll_x;
+                                self.dragging_hscroll = Some(grab);
+                                animating = true;
+                                ctx.request_repaint();
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(grab) = self.dragging_hscroll {
+                hovering_hscroll = true;
+                ui.set_cursor_icon(CursorIcon::Grabbing);
+                if primary_down {
+                    if let Some(p) = interact_pos {
+                        let f = if travel > 0.5 {
+                            ((p.x - grab - (htrack.min.x + pad)) / travel).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        self.scroll_x = f * max_x;
+                        self.target_scroll_x = self.scroll_x;
+                        animating = true;
+                        ctx.request_repaint();
+                    }
+                } else {
+                    self.dragging_hscroll = None;
+                }
+            }
+        } else {
+            self.dragging_hscroll = None;
+        }
+
+        let scrollbar_busy = self.dragging_hscroll.is_some()
+            || self.dragging_vscroll.is_some()
+            || hovering_hscroll
+            || hovering_vscroll;
+
         // Unified wheel controls: Alt=Zoom, Ctrl=Left/Right, Shift/Plain=Up/Down.
-        if response.hovered() {
+        if ui.rect_contains_pointer(rect) {
             if wheel.zoom_delta.abs() > 0.1 {
                 self.zoom_scale(wheel.zoom_delta * 0.0022);
                 animating = true;
@@ -968,7 +1127,7 @@ impl TableViewer {
         }
 
         // Cell selection (click, Shift+click, drag rectangular selection).
-        if self.resizing_col.is_none() {
+        if self.resizing_col.is_none() && !scrollbar_busy {
             let coord_at = |p: Pos2| -> Option<CellCoord> {
                 if !cells_rect.contains(p) || total_rows == 0 || self.col_widths.is_empty() {
                     return None;
@@ -1211,65 +1370,65 @@ impl TableViewer {
             Stroke::new(1.0, grid_col),
         );
 
-        let thumb_col = if theme.is_dark() {
-            Color32::from_rgba_unmultiplied(150, 160, 175, 130)
+        let base_thumb_col = if theme.is_dark() {
+            Color32::from_rgba_unmultiplied(156, 166, 182, 175)
         } else {
-            Color32::from_rgba_unmultiplied(110, 105, 95, 130)
+            Color32::from_rgba_unmultiplied(105, 100, 92, 175)
         };
         if max_y > 1.0 {
-            let vtrack = Rect::from_min_max(
-                Pos2::new(rect.max.x - sb_size, cells_rect.min.y),
-                Pos2::new(rect.max.x, cells_rect.max.y),
+            full_painter.rect_filled(vtrack, 0.0, gutter_bg);
+            full_painter.vline(
+                vtrack.min.x + 0.5,
+                vtrack.min.y..=vtrack.max.y,
+                Stroke::new(1.0, grid_col),
             );
-            let thumb_h = ((cells_rect.height() / total_h.max(1.0)) * vtrack.height())
-                .clamp(28.0, vtrack.height());
+            let pad = 2.0;
+            let usable_h = (vtrack.height() - pad * 2.0).max(1.0);
+            let thumb_h = ((cells_rect.height() / total_h.max(1.0)) * usable_h)
+                .clamp(28.0, usable_h);
+            let travel = (usable_h - thumb_h).max(0.0);
             let frac = (self.scroll_y / max_y).clamp(0.0, 1.0);
-            let thumb_y = vtrack.min.y + frac * (vtrack.height() - thumb_h);
+            let thumb_y = vtrack.min.y + pad + frac * travel;
             let vthumb = Rect::from_min_size(
                 Pos2::new(vtrack.min.x + 2.0, thumb_y),
                 Vec2::new(sb_size - 4.0, thumb_h),
             );
-            let resp = ui.interact(vtrack, ui.scope_id().with("tsv_vscroll"), Sense::click_and_drag());
-            if resp.dragged() || resp.clicked() {
-                if let Some(p) = resp.interact_pointer_pos() {
-                    let f = ((p.y - vtrack.min.y - thumb_h * 0.5)
-                        / (vtrack.height() - thumb_h).max(1.0))
-                    .clamp(0.0, 1.0);
-                    self.scroll_y = f * max_y;
-                    self.target_scroll_y = self.scroll_y;
-                    animating = true;
-                    ctx.request_repaint();
-                }
-            }
-            full_painter.rect_filled(vthumb, 4.0, thumb_col);
+            let vcol = if self.dragging_vscroll.is_some() {
+                pal.accent
+            } else if hovering_vscroll {
+                pal.muted
+            } else {
+                base_thumb_col
+            };
+            full_painter.rect_filled(vthumb, 4.0, vcol);
         }
 
         if max_x > 1.0 {
-            let htrack = Rect::from_min_max(
-                Pos2::new(cells_rect.min.x, rect.max.y - sb_size),
-                Pos2::new(cells_rect.max.x, rect.max.y),
+            full_painter.rect_filled(htrack, 0.0, gutter_bg);
+            full_painter.hline(
+                htrack.min.x..=htrack.max.x,
+                htrack.min.y + 0.5,
+                Stroke::new(1.0, grid_col),
             );
-            let thumb_w = ((cells_rect.width() / total_w.max(1.0)) * htrack.width())
-                .clamp(36.0, htrack.width());
+            let pad = 2.0;
+            let usable_w = (htrack.width() - pad * 2.0).max(1.0);
+            let thumb_w = ((cells_rect.width() / total_w.max(1.0)) * usable_w)
+                .clamp(36.0, usable_w);
+            let travel = (usable_w - thumb_w).max(0.0);
             let frac = (self.scroll_x / max_x).clamp(0.0, 1.0);
-            let thumb_x = htrack.min.x + frac * (htrack.width() - thumb_w);
+            let thumb_x = htrack.min.x + pad + frac * travel;
             let hthumb = Rect::from_min_size(
                 Pos2::new(thumb_x, htrack.min.y + 2.0),
                 Vec2::new(thumb_w, sb_size - 4.0),
             );
-            let resp = ui.interact(htrack, ui.scope_id().with("tsv_hscroll"), Sense::click_and_drag());
-            if resp.dragged() || resp.clicked() {
-                if let Some(p) = resp.interact_pointer_pos() {
-                    let f = ((p.x - htrack.min.x - thumb_w * 0.5)
-                        / (htrack.width() - thumb_w).max(1.0))
-                    .clamp(0.0, 1.0);
-                    self.scroll_x = f * max_x;
-                    self.target_scroll_x = self.scroll_x;
-                    animating = true;
-                    ctx.request_repaint();
-                }
-            }
-            full_painter.rect_filled(hthumb, 4.0, thumb_col);
+            let hcol = if self.dragging_hscroll.is_some() {
+                pal.accent
+            } else if hovering_hscroll {
+                pal.muted
+            } else {
+                base_thumb_col
+            };
+            full_painter.rect_filled(hthumb, 4.0, hcol);
         }
 
         self.has_rendered = true;

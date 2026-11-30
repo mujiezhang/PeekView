@@ -508,6 +508,7 @@ impl TextViewer {
         } else {
             ScrollArea::both()
         }
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
         .auto_shrink([false, false]);
 
         if let Some(target_line) = self.pending_scroll_line.take() {

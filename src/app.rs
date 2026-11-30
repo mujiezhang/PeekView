@@ -8,6 +8,7 @@
 
 use crate::file_kind::FileKind;
 use crate::ipc::{IpcOpenRequest, apply_dwm_dark_mode};
+use crate::office_bridge::OfficeDocKind;
 use crate::perf::{BenchConfig, PerfTracker, qpc_now};
 use crate::settings::PeekViewSettings;
 use crate::theme::AppTheme;
@@ -16,7 +17,10 @@ use crate::translator::hotkey::{CtrlTapMonitor, HotkeyTrigger, cursor_pos_in_cli
 use crate::ui_kit::{self, Icon, TabAction, ZoomAction};
 use crate::viewer::image::{FitMode, ImagePreload, ImageViewer};
 use crate::viewer::markdown::MarkdownViewer;
+use crate::viewer::office::OfficeViewer;
 use crate::viewer::pdf::{PdfFitMode, PdfPageLayout, PdfPreload, PdfViewer};
+use crate::viewer::slides::SlidesFitMode;
+use crate::viewer::spreadsheet::SpreadsheetViewer;
 use crate::viewer::table::TableViewer;
 use crate::viewer::text::TextViewer;
 use crate::viewer::{ModifierWheel, SearchState};
@@ -45,12 +49,18 @@ enum TabViewer {
     Pdf(PdfViewer),
     Markdown(MarkdownViewer),
     Table(TableViewer),
+    Spreadsheet(SpreadsheetViewer),
+    Office(OfficeViewer),
     Text(TextViewer),
 }
 
 impl TabViewer {
     fn uses_egui_scroll(&self) -> bool {
-        matches!(self, TabViewer::Text(_) | TabViewer::Markdown(_))
+        match self {
+            TabViewer::Text(_) | TabViewer::Markdown(_) => true,
+            TabViewer::Office(o) => o.uses_egui_scroll(),
+            _ => false,
+        }
     }
 
     fn is_readable(&self) -> bool {
@@ -58,6 +68,8 @@ impl TabViewer {
             TabViewer::Image(v) => v.has_rendered_content,
             TabViewer::Pdf(v) => v.has_rendered_page,
             TabViewer::Table(v) => v.has_rendered,
+            TabViewer::Spreadsheet(v) => v.has_rendered,
+            TabViewer::Office(v) => v.has_rendered,
             TabViewer::Text(v) => v.has_rendered,
             TabViewer::Markdown(v) => v.has_rendered,
         }
@@ -68,6 +80,8 @@ impl TabViewer {
             TabViewer::Image(v) => v.cancel_pending(),
             TabViewer::Pdf(v) => v.cancel_pending(),
             TabViewer::Table(v) => v.cancel_background(),
+            TabViewer::Spreadsheet(v) => v.cancel_background(),
+            TabViewer::Office(v) => v.cancel_background(),
             TabViewer::Text(v) => v.cancel_background(),
             TabViewer::Markdown(v) => v.cancel_background(),
         }
@@ -111,6 +125,21 @@ impl Tab {
             FileKind::Table { delimiter } => {
                 TabViewer::Table(TableViewer::open(path.clone(), delimiter, Some(ctx.clone())))
             }
+            FileKind::Spreadsheet => {
+                TabViewer::Spreadsheet(SpreadsheetViewer::open(path.clone(), Some(ctx.clone())))
+            }
+            FileKind::Word => TabViewer::Office(OfficeViewer::open(
+                path.clone(),
+                OfficeDocKind::Word,
+                theme,
+                ctx,
+            )),
+            FileKind::Slides => TabViewer::Office(OfficeViewer::open(
+                path.clone(),
+                OfficeDocKind::Slides,
+                theme,
+                ctx,
+            )),
             FileKind::Text => TabViewer::Text(TextViewer::open(path.clone(), Some(ctx.clone()))),
         };
         Self {
@@ -129,6 +158,8 @@ impl Tab {
             TabViewer::Pdf(v) => v.status_text(),
             TabViewer::Markdown(v) => v.status_text(),
             TabViewer::Table(v) => v.status_text(),
+            TabViewer::Spreadsheet(v) => v.status_text(),
+            TabViewer::Office(v) => v.status_text(),
             TabViewer::Text(v) => v.status_text(),
         }
     }
@@ -148,6 +179,9 @@ fn kind_badge_color(kind: FileKind) -> Color32 {
         FileKind::Pdf => Color32::from_rgb(225, 29, 72),
         FileKind::Markdown => Color32::from_rgb(139, 92, 246),
         FileKind::Table { .. } => Color32::from_rgb(16, 185, 129),
+        FileKind::Spreadsheet => Color32::from_rgb(5, 150, 105),
+        FileKind::Word => Color32::from_rgb(37, 99, 235),
+        FileKind::Slides => Color32::from_rgb(234, 88, 12),
         FileKind::Text => Color32::from_rgb(100, 116, 139),
     }
 }
@@ -178,6 +212,7 @@ pub struct PeekViewApp {
     // Global synchronized theme (明亮 / 护眼 / 夜间) and UI state
     theme: AppTheme,
     fullscreen: bool,
+    fullscreen_chrome_open: bool,
     toast: Option<(String, Instant)>,
     focus_page_input: bool,
     focus_row_input: bool,
@@ -307,6 +342,7 @@ impl PeekViewApp {
             ctrl_monitor,
             theme,
             fullscreen: false,
+            fullscreen_chrome_open: false,
             toast: None,
             focus_page_input: false,
             focus_row_input: false,
@@ -364,8 +400,10 @@ impl PeekViewApp {
         }
         let pdf_mode = theme.pdf_color_mode();
         for tab in &mut self.tabs {
-            if let TabViewer::Pdf(pdf) = &mut tab.viewer {
-                pdf.set_color_mode(pdf_mode, ctx);
+            match &mut tab.viewer {
+                TabViewer::Pdf(pdf) => pdf.set_color_mode(pdf_mode, ctx),
+                TabViewer::Office(office) => office.set_theme(theme, ctx),
+                _ => {}
             }
         }
         ctx.request_repaint();
@@ -430,6 +468,93 @@ impl PeekViewApp {
                         let anchor =
                             hover_pos.map(|p| Rect::from_center_size(p, Vec2::new(80.0, 20.0)));
                         captured = Some((sel, "选区".to_string(), anchor, Vec::new()));
+                    }
+                }
+            }
+            TabViewer::Spreadsheet(xls) => {
+                if let Some(sel) = xls.selected_text() {
+                    if !sel.trim().is_empty() {
+                        let anchor =
+                            hover_pos.map(|p| Rect::from_center_size(p, Vec2::new(80.0, 20.0)));
+                        captured = Some((sel, "单元格".to_string(), anchor, Vec::new()));
+                    }
+                }
+            }
+            TabViewer::Office(office) => {
+                if let Some(w) = office.word() {
+                    if let Some(sel) = w.selected_text() {
+                        if !sel.trim().is_empty() {
+                            let anchor = w.selection_screen_rect().or_else(|| {
+                                hover_pos.map(|p| Rect::from_center_size(p, Vec2::new(80.0, 20.0)))
+                            });
+                            captured = Some((sel, "选区".to_string(), anchor, Vec::new()));
+                        }
+                    }
+                    if captured.is_none() && self.translator.hover_paragraph_enabled() {
+                        if let Some(pos) = hover_pos {
+                            if let Some(hit) = w.paragraph_at_screen_pos(pos) {
+                                captured = Some((
+                                    hit.text,
+                                    format!("第 {} 页", hit.page_index + 1),
+                                    Some(hit.anchor_screen_rect),
+                                    hit.highlight_rects,
+                                ));
+                            }
+                        }
+                    }
+                } else if let Some(s) = office.slides() {
+                    if let Some(sel) = s.selected_text() {
+                        if !sel.trim().is_empty() {
+                            let anchor = s.selection_screen_rect().or_else(|| {
+                                hover_pos.map(|p| Rect::from_center_size(p, Vec2::new(80.0, 20.0)))
+                            });
+                            captured = Some((sel, "选区".to_string(), anchor, Vec::new()));
+                        }
+                    }
+                    if captured.is_none() && self.translator.hover_paragraph_enabled() {
+                        if let Some(pos) = hover_pos {
+                            if let Some(hit) = s.paragraph_at_screen_pos(pos) {
+                                captured = Some((
+                                    hit.text,
+                                    format!("第 {} 页幻灯片", hit.slide_index + 1),
+                                    Some(hit.anchor_screen_rect),
+                                    Vec::new(),
+                                ));
+                            }
+                        }
+                    }
+                    if captured.is_none() {
+                        if let Some(txt) = s.current_slide_text() {
+                            let anchor = hover_pos
+                                .map(|p| Rect::from_center_size(p, Vec2::new(80.0, 20.0)));
+                            captured = Some((
+                                txt,
+                                format!("第 {} 页幻灯片", s.current_slide + 1),
+                                anchor,
+                                Vec::new(),
+                            ));
+                        }
+                    }
+                } else if let Some(pdf) = office.pdf() {
+                    if let Some(sel) = pdf.selected_text() {
+                        if !sel.trim().is_empty() {
+                            let anchor = pdf.selection_screen_rect().or_else(|| {
+                                hover_pos.map(|p| Rect::from_center_size(p, Vec2::new(80.0, 20.0)))
+                            });
+                            captured = Some((sel, "选区".to_string(), anchor, Vec::new()));
+                        }
+                    }
+                    if captured.is_none() && self.translator.hover_paragraph_enabled() {
+                        if let Some(pos) = hover_pos {
+                            if let Some(hit) = pdf.paragraph_at_screen_pos(pos) {
+                                captured = Some((
+                                    hit.text,
+                                    format!("第 {} 页", hit.page_index + 1),
+                                    Some(hit.anchor_screen_rect),
+                                    hit.highlight_rects,
+                                ));
+                            }
+                        }
                     }
                 }
             }
@@ -628,7 +753,8 @@ impl PeekViewApp {
             .add_filter(
                 "支持的文件",
                 &[
-                    "png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "svg", "pdf", "md",
+                    "png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "svg", "pdf",
+                    "xlsx", "xlsm", "xlsb", "xls", "ods", "docx", "doc", "pptx", "ppt", "md",
                     "markdown", "tsv", "csv", "txt", "log", "json", "toml", "yaml", "yml",
                 ],
             )
@@ -641,9 +767,65 @@ impl PeekViewApp {
         }
     }
 
+    fn is_slides_presenting(&self) -> bool {
+        self.focused_tab().is_some_and(|t| {
+            matches!(&t.viewer, TabViewer::Office(o) if o.slides().is_some_and(|s| s.is_presenting()))
+        })
+    }
+
+    fn start_slides_presentation(&mut self, from_beginning: bool, ctx: &Context) {
+        let mut started = false;
+        if let Some(tab) = self.focused_tab_mut() {
+            if let TabViewer::Office(o) = &mut tab.viewer {
+                if let Some(s) = o.slides_mut() {
+                    s.start_presentation(from_beginning, ctx);
+                    started = true;
+                } else if o.kind == OfficeDocKind::Slides {
+                    if let Some(pdf) = o.pdf_mut() {
+                        pdf.show_sidebar = false;
+                        pdf.set_fit_page(ctx);
+                        if from_beginning {
+                            pdf.jump_to_page(1, ctx);
+                        }
+                        started = true;
+                    }
+                }
+            }
+        }
+        if started {
+            if self.translator.is_popup_visible() {
+                self.translator.close_popup();
+            }
+            self.fullscreen = true;
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
+            ctx.request_repaint();
+        }
+    }
+
+    fn exit_slides_presentation(&mut self, ctx: &Context) {
+        for tab in &mut self.tabs {
+            if let TabViewer::Office(o) = &mut tab.viewer {
+                if let Some(s) = o.slides_mut() {
+                    s.exit_presentation(ctx);
+                }
+            }
+        }
+        self.fullscreen = false;
+        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+        ctx.request_repaint();
+    }
+
     fn toggle_fullscreen(&mut self, ctx: &Context) {
+        if self.is_slides_presenting() {
+            self.exit_slides_presentation(ctx);
+            return;
+        }
         self.fullscreen = !self.fullscreen;
+        self.fullscreen_chrome_open = false;
         ctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.fullscreen));
+        if self.fullscreen {
+            self.show_toast("已进入全屏 · 移至顶部呼出工具栏 · 按 Esc 或 F11 退出".to_string());
+        }
         ctx.request_repaint();
     }
 
@@ -772,6 +954,18 @@ impl PeekViewApp {
             )
         });
 
+        let (f5, shift_f5, key_g, shift_held) = ctx.input(|i| {
+            let ctrl = i.modifiers.ctrl || i.modifiers.command;
+            let alt = i.modifiers.alt;
+            let shift = i.modifiers.shift;
+            (
+                !ctrl && !alt && !shift && i.key_pressed(Key::F5),
+                !ctrl && !alt && shift && i.key_pressed(Key::F5),
+                !ctrl && !alt && i.key_pressed(Key::G),
+                shift,
+            )
+        });
+
         if close_req {
             self.cancel_all_background_tasks();
             self.write_bench_report_if_configured();
@@ -828,6 +1022,15 @@ impl PeekViewApp {
                 match &mut tab.viewer {
                     TabViewer::Pdf(p) => p.toggle_sidebar(ctx),
                     TabViewer::Markdown(m) => m.show_outline = !m.show_outline,
+                    TabViewer::Office(o) => {
+                        if let Some(w) = o.word_mut() {
+                            w.toggle_sidebar(ctx);
+                        } else if let Some(s) = o.slides_mut() {
+                            s.show_sidebar = !s.show_sidebar;
+                        } else if let Some(p) = o.pdf_mut() {
+                            p.toggle_sidebar(ctx);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -835,6 +1038,16 @@ impl PeekViewApp {
 
         if f11 {
             self.toggle_fullscreen(ctx);
+        }
+
+        if (f5 || shift_f5) && !typing_in_widget {
+            let is_slides = self
+                .focused_tab()
+                .is_some_and(|t| matches!(&t.viewer, TabViewer::Office(o) if o.kind == OfficeDocKind::Slides));
+            if is_slides {
+                self.start_slides_presentation(f5, ctx);
+                return;
+            }
         }
 
         if ctrl_f {
@@ -874,6 +1087,21 @@ impl PeekViewApp {
                 self.translator.close_settings();
             } else if self.translator.is_popup_visible() {
                 self.translator.close_popup();
+            } else if self.is_slides_presenting() {
+                let mut closed_grid = false;
+                if let Some(tab) = self.focused_tab_mut() {
+                    if let TabViewer::Office(o) = &mut tab.viewer {
+                        if let Some(s) = o.slides_mut() {
+                            if s.show_grid {
+                                s.show_grid = false;
+                                closed_grid = true;
+                            }
+                        }
+                    }
+                }
+                if !closed_grid {
+                    self.exit_slides_presentation(ctx);
+                }
             } else if self.fullscreen {
                 self.toggle_fullscreen(ctx);
             } else if let Some(tab) = self.focused_tab_mut() {
@@ -885,7 +1113,25 @@ impl PeekViewApp {
                 } else {
                     match &mut tab.viewer {
                         TabViewer::Pdf(p) => p.clear_selection(),
+                        TabViewer::Office(o) => {
+                            if let Some(w) = o.word_mut() {
+                                if w.show_stats {
+                                    w.show_stats = false;
+                                } else {
+                                    w.clear_selection();
+                                }
+                            } else if let Some(s) = o.slides_mut() {
+                                if s.show_grid {
+                                    s.show_grid = false;
+                                } else {
+                                    s.clear_selection();
+                                }
+                            } else if let Some(p) = o.pdf_mut() {
+                                p.clear_selection();
+                            }
+                        }
                         TabViewer::Table(t) => t.clear_selection(),
+                        TabViewer::Spreadsheet(s) => s.clear_selection(),
                         _ => {}
                     }
                 }
@@ -899,6 +1145,10 @@ impl PeekViewApp {
                     match &mut tab.viewer {
                         TabViewer::Pdf(p) => p.jump_search_match(delta, &mut tab.search, ctx),
                         TabViewer::Table(t) => t.jump_search_match(delta, &mut tab.search, ctx),
+                        TabViewer::Spreadsheet(s) => {
+                            s.jump_search_match(delta, &mut tab.search, ctx)
+                        }
+                        TabViewer::Office(o) => o.jump_search_match(delta, &mut tab.search, ctx),
                         TabViewer::Text(t) => t.jump_search_match(delta, &mut tab.search, ctx),
                         TabViewer::Markdown(m) => m.jump_search_match(delta, &mut tab.search, ctx),
                         _ => {}
@@ -910,6 +1160,7 @@ impl PeekViewApp {
         if ctrl_shift_c && !typing_in_widget {
             let copied = self.focused_tab().and_then(|t| match &t.viewer {
                 TabViewer::Table(tbl) => tbl.selected_text_with_headers(),
+                TabViewer::Spreadsheet(xls) => xls.selected_text_with_headers(),
                 _ => None,
             });
             if let Some(sel) = copied {
@@ -931,6 +1182,28 @@ impl PeekViewApp {
                     .selected_text()
                     .map(CopyKind::Text)
                     .unwrap_or(CopyKind::None),
+                Some(TabViewer::Spreadsheet(xls)) => xls
+                    .selected_text()
+                    .map(CopyKind::Text)
+                    .unwrap_or(CopyKind::None),
+                Some(TabViewer::Office(o)) => {
+                    if let Some(w) = o.word() {
+                        w.selected_text()
+                            .map(CopyKind::Text)
+                            .unwrap_or(CopyKind::None)
+                    } else if let Some(s) = o.slides() {
+                        s.selected_text()
+                            .or_else(|| s.current_slide_text())
+                            .map(CopyKind::Text)
+                            .unwrap_or(CopyKind::None)
+                    } else if let Some(p) = o.pdf() {
+                        p.selected_text()
+                            .map(CopyKind::Text)
+                            .unwrap_or(CopyKind::None)
+                    } else {
+                        CopyKind::None
+                    }
+                }
                 _ => CopyKind::None,
             };
             match action {
@@ -944,6 +1217,25 @@ impl PeekViewApp {
             return;
         }
 
+        // During PowerPoint-style fullscreen presentation, route arrow/space/page keys cleanly to presentation stepper
+        if self.is_slides_presenting() {
+            if let Some(tab) = self.focused_tab_mut() {
+                if let TabViewer::Office(o) = &mut tab.viewer {
+                    if let Some(s) = o.slides_mut() {
+                        if !s.show_grid {
+                            if arrow_left || page_up || arrow_up {
+                                s.presentation_step(-1, ctx);
+                            }
+                            if arrow_right || page_down || arrow_down || key_space {
+                                s.presentation_step(1, ctx);
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
         if key_i {
             self.set_theme(self.theme.next(), ctx);
         }
@@ -954,6 +1246,21 @@ impl PeekViewApp {
                     TabViewer::Image(v) => v.set_fit_window(ctx),
                     TabViewer::Pdf(v) => v.set_fit_width(ctx),
                     TabViewer::Table(v) => v.reset_scale(),
+                    TabViewer::Spreadsheet(v) => v.reset_scale(),
+                    TabViewer::Office(o) => {
+                        let is_slides = o.kind == OfficeDocKind::Slides;
+                        if let Some(w) = o.word_mut() {
+                            w.set_fit_width(ctx);
+                        } else if let Some(s) = o.slides_mut() {
+                            s.set_fit_stage(ctx);
+                        } else if let Some(p) = o.pdf_mut() {
+                            if is_slides {
+                                p.set_fit_page(ctx);
+                            } else {
+                                p.set_fit_width(ctx);
+                            }
+                        }
+                    }
                     TabViewer::Text(v) => v.reset_font(),
                     TabViewer::Markdown(v) => v.reset_scale(),
                 }
@@ -1103,6 +1410,170 @@ impl PeekViewApp {
                     }
                     if page_up {
                         t.scroll_by_delta(-480.0, ctx);
+                    }
+                }
+                TabViewer::Spreadsheet(s) => {
+                    if ctrl_a {
+                        s.select_all(ctx);
+                    }
+                    if ctrl_g {
+                        focus_row = true;
+                    }
+                    if zoom_in {
+                        s.zoom_scale(0.1);
+                    }
+                    if zoom_out {
+                        s.zoom_scale(-0.1);
+                    }
+                    if arrow_down {
+                        s.move_selection(1, 0, shift_held, ctx);
+                    }
+                    if arrow_up {
+                        s.move_selection(-1, 0, shift_held, ctx);
+                    }
+                    if arrow_right {
+                        s.move_selection(0, 1, shift_held, ctx);
+                    }
+                    if arrow_left {
+                        s.move_selection(0, -1, shift_held, ctx);
+                    }
+                    if page_down {
+                        s.move_selection(18, 0, shift_held, ctx);
+                    }
+                    if page_up {
+                        s.move_selection(-18, 0, shift_held, ctx);
+                    }
+                }
+                TabViewer::Office(o) => {
+                    let is_slides = o.kind == OfficeDocKind::Slides;
+                    if let Some(w) = o.word_mut() {
+                        if ctrl_a {
+                            w.select_current_page();
+                        }
+                        if ctrl_g {
+                            focus_page = true;
+                        }
+                        if key_1 {
+                            w.set_page_layout(PdfPageLayout::SinglePage, ctx);
+                        }
+                        if key_2 {
+                            w.set_page_layout(PdfPageLayout::TwoPageSpread, ctx);
+                        }
+                        let step_pages = if w.page_layout == PdfPageLayout::TwoPageSpread {
+                            2
+                        } else {
+                            1
+                        };
+                        if arrow_down {
+                            w.scroll_by_delta(96.0, ctx);
+                        }
+                        if arrow_up {
+                            w.scroll_by_delta(-96.0, ctx);
+                        }
+                        if page_down {
+                            let next = (w.current_page + 1 + step_pages).min(w.page_count());
+                            w.jump_to_page(next, ctx);
+                        }
+                        if page_up {
+                            let prev = (w.current_page + 1).saturating_sub(step_pages).max(1);
+                            w.jump_to_page(prev, ctx);
+                        }
+                        if key_w {
+                            w.set_fit_width(ctx);
+                        }
+                        if key_f {
+                            w.set_fit_page(ctx);
+                        }
+                        if zoom_in {
+                            w.zoom_by(1.18, None, ctx);
+                        }
+                        if zoom_out {
+                            w.zoom_by(1.0 / 1.18, None, ctx);
+                        }
+                    } else if let Some(s) = o.slides_mut() {
+                        if ctrl_g {
+                            focus_page = true;
+                        }
+                        if key_g {
+                            s.show_grid = !s.show_grid;
+                            ctx.request_repaint();
+                        }
+                        if !s.show_grid {
+                            if arrow_left || page_up || arrow_up {
+                                s.step_slide(-1, ctx);
+                            }
+                            if arrow_right || page_down || arrow_down || key_space {
+                                s.step_slide(1, ctx);
+                            }
+                            if key_0 || key_f {
+                                s.set_fit_stage(ctx);
+                            }
+                            if zoom_in {
+                                s.zoom_by(1.2, None, ctx);
+                            }
+                            if zoom_out {
+                                s.zoom_by(1.0 / 1.2, None, ctx);
+                            }
+                        }
+                    } else if let Some(pdf) = o.pdf_mut() {
+                        if ctrl_a {
+                            pdf.select_current_page();
+                        }
+                        if ctrl_g {
+                            focus_page = true;
+                        }
+                        if key_1 {
+                            pdf.set_page_layout(PdfPageLayout::SinglePage, ctx);
+                        }
+                        if key_2 {
+                            pdf.set_page_layout(PdfPageLayout::TwoPageSpread, ctx);
+                        }
+                        let step_pages = if pdf.page_layout == PdfPageLayout::TwoPageSpread {
+                            2
+                        } else {
+                            1
+                        };
+                        if is_slides && (arrow_right || key_space) {
+                            let next = (pdf.current_page + 1 + step_pages).min(pdf.page_count());
+                            pdf.jump_to_page(next, ctx);
+                        } else if is_slides && arrow_left {
+                            let prev = (pdf.current_page + 1).saturating_sub(step_pages).max(1);
+                            pdf.jump_to_page(prev, ctx);
+                        }
+                        if arrow_down {
+                            pdf.scroll_by_delta(96.0, ctx);
+                        }
+                        if arrow_up {
+                            pdf.scroll_by_delta(-96.0, ctx);
+                        }
+                        if page_down {
+                            let next = (pdf.current_page + 1 + step_pages).min(pdf.page_count());
+                            pdf.jump_to_page(next, ctx);
+                        }
+                        if page_up {
+                            let prev = (pdf.current_page + 1).saturating_sub(step_pages).max(1);
+                            pdf.jump_to_page(prev, ctx);
+                        }
+                        if key_w {
+                            pdf.set_fit_width(ctx);
+                        }
+                        if key_f || (is_slides && key_0) {
+                            pdf.set_fit_page(ctx);
+                        }
+                        if key_r {
+                            pdf.rotate_cw(ctx);
+                            close_translator = true;
+                        }
+                        if shift_r {
+                            pdf.rotate_ccw(ctx);
+                            close_translator = true;
+                        }
+                        if zoom_in {
+                            pdf.zoom_by(1.18, None, ctx);
+                        }
+                        if zoom_out {
+                            pdf.zoom_by(1.0 / 1.18, None, ctx);
+                        }
                     }
                 }
             }
@@ -1282,6 +1753,7 @@ impl PeekViewApp {
         let mut want_copy_image = false;
         let mut want_reveal = false;
         let mut want_fullscreen = false;
+        let mut want_start_present: Option<bool> = None;
         let mut want_translate_click = false;
         let mut want_translate_settings = false;
         let mut next_theme: Option<AppTheme> = None;
@@ -1849,6 +2321,840 @@ impl PeekViewApp {
                                     tab.search.focus_requested = tab.search.open;
                                 }
                             }
+                            TabViewer::Spreadsheet(s) => {
+                                if s.sheet_count() > 1 {
+                                    if ui_kit::icon_button(
+                                        ui,
+                                        &pal,
+                                        Icon::ChevronLeft,
+                                        false,
+                                        "上一个工作表",
+                                    )
+                                    .clicked()
+                                    {
+                                        s.step_sheet(-1, &ctx);
+                                    }
+                                    if ui_kit::icon_button(
+                                        ui,
+                                        &pal,
+                                        Icon::ChevronRight,
+                                        false,
+                                        "下一个工作表",
+                                    )
+                                    .clicked()
+                                    {
+                                        s.step_sheet(1, &ctx);
+                                    }
+                                    ui_kit::toolbar_divider(ui, &pal);
+                                }
+
+                                Frame::NONE
+                                    .fill(pal.control_bg)
+                                    .stroke(Stroke::new(1.0, pal.border))
+                                    .corner_radius(CornerRadius::same(7))
+                                    .inner_margin(Margin::symmetric(8, 3))
+                                    .show(ui, |ui| {
+                                        let te = ui.add_sized(
+                                            [74.0, 18.0],
+                                            egui::TextEdit::singleline(&mut s.row_jump_input)
+                                                .frame(Frame::NONE)
+                                                .font(FontId::proportional(12.0))
+                                                .hint_text("跳至行号"),
+                                        );
+                                        if self.focus_row_input {
+                                            te.request_focus();
+                                            self.focus_row_input = false;
+                                        }
+                                        if te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
+                                        {
+                                            if let Ok(r) = s.row_jump_input.trim().parse::<usize>()
+                                            {
+                                                s.jump_to_row(r, &ctx);
+                                            }
+                                        }
+                                    });
+
+                                if ui_kit::tool_button(
+                                    ui,
+                                    &pal,
+                                    Some(Icon::Freeze),
+                                    if compact { None } else { Some("冻结首行") },
+                                    s.is_top_row_frozen(),
+                                    false,
+                                    "冻结或取消冻结顶部首行，向下滚动时保留列标题",
+                                )
+                                .clicked()
+                                {
+                                    s.toggle_freeze_top_row(&ctx);
+                                }
+
+                                if ui_kit::tool_button(
+                                    ui,
+                                    &pal,
+                                    Some(Icon::Filter),
+                                    if compact { None } else { Some("筛选") },
+                                    s.show_filter_bar || s.has_active_sort_or_filter(),
+                                    false,
+                                    "按关键词或指定列实时筛选与排序（也可直接点击列标题排序）",
+                                )
+                                .clicked()
+                                {
+                                    s.toggle_filter_bar(&ctx);
+                                }
+
+                                if ui_kit::icon_button(
+                                    ui,
+                                    &pal,
+                                    Icon::FitWidth,
+                                    false,
+                                    "按内容自适应所有列宽（也可双击列边界单列自适应）",
+                                )
+                                .clicked()
+                                {
+                                    s.auto_fit_all_columns(&ctx);
+                                }
+
+                                match ui_kit::zoom_capsule(
+                                    ui,
+                                    &pal,
+                                    "xls_zoom",
+                                    s.scale * 100.0,
+                                    "缩小表格 (Alt+滚轮)",
+                                    "点击恢复 100% 缩放 (Ctrl+0)",
+                                    "放大表格 (Alt+滚轮)",
+                                ) {
+                                    ZoomAction::Out => s.zoom_scale(-0.1),
+                                    ZoomAction::Reset => s.reset_scale(),
+                                    ZoomAction::In => s.zoom_scale(0.1),
+                                    ZoomAction::None => {}
+                                }
+
+                                if ui_kit::tool_button(
+                                    ui,
+                                    &pal,
+                                    Some(Icon::Copy),
+                                    if compact { None } else { Some("含首行复制") },
+                                    false,
+                                    false,
+                                    "连同第 1 行标题一起复制选区 (Ctrl+Shift+C)",
+                                )
+                                .clicked()
+                                {
+                                    if let Some(sel) = s.selected_text_with_headers() {
+                                        let n = sel.chars().count();
+                                        let ok = arboard::Clipboard::new()
+                                            .and_then(|mut cb| cb.set_text(sel.clone()))
+                                            .is_ok();
+                                        if !ok {
+                                            ctx.copy_text(sel);
+                                        }
+                                        new_toast = Some(format!("已含首行复制 {} 个字符", n));
+                                    }
+                                }
+
+                                if ui_kit::icon_button(
+                                    ui,
+                                    &pal,
+                                    Icon::Download,
+                                    false,
+                                    "将当前工作表（含当前排序/筛选结果）导出为 CSV / TSV",
+                                )
+                                .clicked()
+                                {
+                                    if let Some(msg) = s.export_current_sheet_csv() {
+                                        new_toast = Some(msg);
+                                    }
+                                }
+
+                                if ui_kit::icon_button(
+                                    ui,
+                                    &pal,
+                                    Icon::Search,
+                                    tab.search.open,
+                                    "搜索当前工作表 (Ctrl+F)",
+                                )
+                                .clicked()
+                                {
+                                    tab.search.open = !tab.search.open;
+                                    tab.search.focus_requested = tab.search.open;
+                                }
+                            }
+                            TabViewer::Office(o) => {
+                                let is_slides = o.kind == OfficeDocKind::Slides;
+                                let mut want_native_export: Option<bool> = None;
+                                let mut want_fast_engine = false;
+                                if let Some(w) = o.word_mut() {
+                                    if ui_kit::icon_button(
+                                        ui,
+                                        &pal,
+                                        Icon::Sidebar,
+                                        w.show_sidebar,
+                                        "显示/隐藏左侧目录与页面缩略图 (Ctrl+B)",
+                                    )
+                                    .clicked()
+                                    {
+                                        w.toggle_sidebar(&ctx);
+                                    }
+
+                                    if let Some(layout) = ui_kit::segmented_control(
+                                        ui,
+                                        &pal,
+                                        "word_layout_seg",
+                                        w.page_layout,
+                                        &[
+                                            (
+                                                PdfPageLayout::SinglePage,
+                                                Some(Icon::SinglePage),
+                                                if ultra_compact { "" } else { "单页" },
+                                                "单页模式 (快捷键 1)",
+                                            ),
+                                            (
+                                                PdfPageLayout::TwoPageSpread,
+                                                Some(Icon::DoublePage),
+                                                if ultra_compact { "" } else { "双页" },
+                                                "双页并排对照模式 (快捷键 2)",
+                                            ),
+                                        ],
+                                    ) {
+                                        w.set_page_layout(layout, &ctx);
+                                    }
+
+                                    let step = if w.page_layout == PdfPageLayout::TwoPageSpread {
+                                        2
+                                    } else {
+                                        1
+                                    };
+                                    let total = w.page_count().max(1);
+                                    Frame::NONE
+                                        .fill(pal.control_bg)
+                                        .stroke(Stroke::new(1.0, pal.border))
+                                        .corner_radius(CornerRadius::same(7))
+                                        .inner_margin(Margin::symmetric(2, 1))
+                                        .show(ui, |ui| {
+                                            ui.set_height(24.0);
+                                            ui.horizontal_centered(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 1.0;
+                                                if ui_kit::icon_button(
+                                                    ui,
+                                                    &pal,
+                                                    Icon::ChevronLeft,
+                                                    false,
+                                                    "上一页 (PageUp)",
+                                                )
+                                                .clicked()
+                                                {
+                                                    let prev = (w.current_page + 1)
+                                                        .saturating_sub(step)
+                                                        .max(1);
+                                                    w.jump_to_page(prev, &ctx);
+                                                }
+                                                let te = ui.add_sized(
+                                                    [34.0, 20.0],
+                                                    egui::TextEdit::singleline(
+                                                        &mut w.page_jump_input,
+                                                    )
+                                                    .frame(Frame::NONE)
+                                                    .font(FontId::proportional(12.2))
+                                                    .align(egui::Align2::CENTER_CENTER),
+                                                );
+                                                if self.focus_page_input {
+                                                    te.request_focus();
+                                                    self.focus_page_input = false;
+                                                }
+                                                w.page_jump_editing = te.has_focus();
+                                                if te.lost_focus()
+                                                    && ui.input(|i| i.key_pressed(Key::Enter))
+                                                {
+                                                    if let Ok(p) =
+                                                        w.page_jump_input.trim().parse::<usize>()
+                                                    {
+                                                        w.jump_to_page(p, &ctx);
+                                                    }
+                                                }
+                                                ui.label(
+                                                    RichText::new(format!("/ {} ", total))
+                                                        .size(11.8)
+                                                        .color(pal.muted),
+                                                );
+                                                if ui_kit::icon_button(
+                                                    ui,
+                                                    &pal,
+                                                    Icon::ChevronRight,
+                                                    false,
+                                                    "下一页 (PageDown)",
+                                                )
+                                                .clicked()
+                                                {
+                                                    let next =
+                                                        (w.current_page + 1 + step).min(total);
+                                                    w.jump_to_page(next, &ctx);
+                                                }
+                                            });
+                                        });
+
+                                    ui_kit::toolbar_divider(ui, &pal);
+
+                                    if let Some(fit) = ui_kit::segmented_control(
+                                        ui,
+                                        &pal,
+                                        "word_fit_seg",
+                                        w.fit_mode,
+                                        &[
+                                            (
+                                                PdfFitMode::FitWidth,
+                                                Some(Icon::FitWidth),
+                                                if compact { "" } else { "适合宽度" },
+                                                "自动缩放以铺满窗口宽度 (快捷键 W)",
+                                            ),
+                                            (
+                                                PdfFitMode::FitPage,
+                                                Some(Icon::FitPage),
+                                                if compact { "" } else { "适合整页" },
+                                                "完整显示整页 (快捷键 F)",
+                                            ),
+                                        ],
+                                    ) {
+                                        match fit {
+                                            PdfFitMode::FitWidth => w.set_fit_width(&ctx),
+                                            PdfFitMode::FitPage => w.set_fit_page(&ctx),
+                                            PdfFitMode::Custom => {}
+                                        }
+                                    }
+
+                                    match ui_kit::zoom_capsule(
+                                        ui,
+                                        &pal,
+                                        "word_zoom",
+                                        w.zoom_percent(),
+                                        "缩小页面 (Alt+滚轮 / -)",
+                                        "点击恢复适合宽度 (W)",
+                                        "放大页面 (Alt+滚轮 / +)",
+                                    ) {
+                                        ZoomAction::Out => w.zoom_by(1.0 / 1.2, None, &ctx),
+                                        ZoomAction::Reset => w.set_fit_width(&ctx),
+                                        ZoomAction::In => w.zoom_by(1.2, None, &ctx),
+                                        ZoomAction::None => {}
+                                    }
+
+                                    ui_kit::toolbar_divider(ui, &pal);
+
+                                    if ui_kit::tool_button(
+                                        ui,
+                                        &pal,
+                                        Some(Icon::Markup),
+                                        if compact { None } else { Some("修订") },
+                                        w.show_markup,
+                                        false,
+                                        "切换显示或隐藏文档修订痕迹与批注气球",
+                                    )
+                                    .clicked()
+                                    {
+                                        w.toggle_markup(&ctx);
+                                    }
+
+                                    if ui_kit::tool_button(
+                                        ui,
+                                        &pal,
+                                        Some(Icon::Info),
+                                        if compact { None } else { Some("统计") },
+                                        w.show_stats,
+                                        false,
+                                        "查看字数、汉字、段落、表格、图片与批注统计",
+                                    )
+                                    .clicked()
+                                    {
+                                        w.show_stats = !w.show_stats;
+                                    }
+
+                                    if ui_kit::tool_button(
+                                        ui,
+                                        &pal,
+                                        Some(Icon::Refresh),
+                                        if compact { None } else { Some("原版对照") },
+                                        false,
+                                        false,
+                                        "按需调用本机 Office / WPS 导出 PDF 对照原版排版",
+                                    )
+                                    .clicked()
+                                    {
+                                        want_native_export = Some(false);
+                                    }
+
+                                    if ui_kit::icon_button(
+                                        ui,
+                                        &pal,
+                                        Icon::Search,
+                                        tab.search.open,
+                                        "全文搜索文档文字 (Ctrl+F)",
+                                    )
+                                    .clicked()
+                                    {
+                                        tab.search.open = !tab.search.open;
+                                        tab.search.focus_requested = tab.search.open;
+                                    }
+                                } else if let Some(s) = o.slides_mut() {
+                                    if ui_kit::icon_button(
+                                        ui,
+                                        &pal,
+                                        Icon::Sidebar,
+                                        s.show_sidebar,
+                                        "显示/隐藏左侧幻灯片缩略导航 (Ctrl+B)",
+                                    )
+                                    .clicked()
+                                    {
+                                        s.show_sidebar = !s.show_sidebar;
+                                    }
+
+                                    let total = s.slide_count().max(1);
+                                    Frame::NONE
+                                        .fill(pal.control_bg)
+                                        .stroke(Stroke::new(1.0, pal.border))
+                                        .corner_radius(CornerRadius::same(7))
+                                        .inner_margin(Margin::symmetric(2, 1))
+                                        .show(ui, |ui| {
+                                            ui.set_height(24.0);
+                                            ui.horizontal_centered(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 1.0;
+                                                if ui_kit::icon_button(
+                                                    ui,
+                                                    &pal,
+                                                    Icon::ChevronLeft,
+                                                    false,
+                                                    "上一张幻灯片 (← / PageUp)",
+                                                )
+                                                .clicked()
+                                                {
+                                                    s.step_slide(-1, &ctx);
+                                                }
+                                                let te = ui.add_sized(
+                                                    [34.0, 20.0],
+                                                    egui::TextEdit::singleline(
+                                                        &mut s.slide_jump_input,
+                                                    )
+                                                    .frame(Frame::NONE)
+                                                    .font(FontId::proportional(12.2))
+                                                    .align(egui::Align2::CENTER_CENTER),
+                                                );
+                                                if self.focus_page_input {
+                                                    te.request_focus();
+                                                    self.focus_page_input = false;
+                                                }
+                                                s.slide_jump_editing = te.has_focus();
+                                                if te.lost_focus()
+                                                    && ui.input(|i| i.key_pressed(Key::Enter))
+                                                {
+                                                    if let Ok(p) =
+                                                        s.slide_jump_input.trim().parse::<usize>()
+                                                    {
+                                                        s.jump_to_slide(p, &ctx);
+                                                    }
+                                                }
+                                                ui.label(
+                                                    RichText::new(format!("/ {} ", total))
+                                                        .size(11.8)
+                                                        .color(pal.muted),
+                                                );
+                                                if ui_kit::icon_button(
+                                                    ui,
+                                                    &pal,
+                                                    Icon::ChevronRight,
+                                                    false,
+                                                    "下一张幻灯片 (→ / Space / PageDown)",
+                                                )
+                                                .clicked()
+                                                {
+                                                    s.step_slide(1, &ctx);
+                                                }
+                                            });
+                                        });
+
+                                    ui_kit::toolbar_divider(ui, &pal);
+
+                                    if ui_kit::tool_button(
+                                        ui,
+                                        &pal,
+                                        Some(Icon::Play),
+                                        if ultra_compact { None } else { Some("放映") },
+                                        s.is_presenting(),
+                                        true,
+                                        "全屏幻灯片放映（从当前页开始 Shift+F5；按 F5 从头放映；放映内支持激光笔 L、黑屏 B、白屏 W、概览 G）",
+                                    )
+                                    .clicked()
+                                    {
+                                        want_start_present = Some(false);
+                                    }
+
+                                    if ui_kit::tool_button(
+                                        ui,
+                                        &pal,
+                                        Some(Icon::Grid),
+                                        if compact { None } else { Some("概览") },
+                                        s.show_grid,
+                                        false,
+                                        "幻灯片多列网格概览，点击快速跳页 (快捷键 G)",
+                                    )
+                                    .clicked()
+                                    {
+                                        s.show_grid = !s.show_grid;
+                                    }
+
+                                    if ui_kit::tool_button(
+                                        ui,
+                                        &pal,
+                                        Some(Icon::FitPage),
+                                        if compact { None } else { Some("适应窗口") },
+                                        s.fit_mode == SlidesFitMode::FitStage,
+                                        false,
+                                        "完整显示当前幻灯片 (F / 0)",
+                                    )
+                                    .clicked()
+                                    {
+                                        s.set_fit_stage(&ctx);
+                                    }
+
+                                    match ui_kit::zoom_capsule(
+                                        ui,
+                                        &pal,
+                                        "slides_zoom",
+                                        s.zoom_percent(),
+                                        "缩小幻灯片 (Alt+滚轮 / -)",
+                                        "点击恢复适应窗口 (F / 0)",
+                                        "放大幻灯片 (Alt+滚轮 / +)",
+                                    ) {
+                                        ZoomAction::Out => s.zoom_by(1.0 / 1.2, None, &ctx),
+                                        ZoomAction::Reset => s.set_fit_stage(&ctx),
+                                        ZoomAction::In => s.zoom_by(1.2, None, &ctx),
+                                        ZoomAction::None => {}
+                                    }
+
+                                    if ui_kit::tool_button(
+                                        ui,
+                                        &pal,
+                                        Some(Icon::BookOpen),
+                                        if compact { None } else { Some("备注") },
+                                        s.show_notes,
+                                        false,
+                                        "展开或隐藏演讲者备注栏",
+                                    )
+                                    .clicked()
+                                    {
+                                        s.show_notes = !s.show_notes;
+                                    }
+
+                                    if ui_kit::icon_button(
+                                        ui,
+                                        &pal,
+                                        Icon::Download,
+                                        false,
+                                        "导出当前幻灯片为 2560px 高清 PNG 图片",
+                                    )
+                                    .clicked()
+                                    {
+                                        s.export_current_slide_png();
+                                    }
+
+                                    if ui_kit::icon_button(
+                                        ui,
+                                        &pal,
+                                        Icon::Copy,
+                                        false,
+                                        "复制选中文字或本页全部文字 (Ctrl+C)",
+                                    )
+                                    .clicked()
+                                    {
+                                        if let Some(txt) =
+                                            s.selected_text().or_else(|| s.current_slide_text())
+                                        {
+                                            let ok = arboard::Clipboard::new()
+                                                .and_then(|mut cb| cb.set_text(txt.clone()))
+                                                .is_ok();
+                                            if !ok {
+                                                ctx.copy_text(txt);
+                                            }
+                                            new_toast = Some("已复制当前幻灯片文字".to_string());
+                                        }
+                                    }
+
+                                    ui_kit::toolbar_divider(ui, &pal);
+
+                                    if ui_kit::tool_button(
+                                        ui,
+                                        &pal,
+                                        Some(Icon::Refresh),
+                                        if compact { None } else { Some("原版对照") },
+                                        false,
+                                        false,
+                                        "按需调用本机 PowerPoint / WPS 导出 PDF 对照原版排版",
+                                    )
+                                    .clicked()
+                                    {
+                                        want_native_export = Some(false);
+                                    }
+
+                                    if ui_kit::icon_button(
+                                        ui,
+                                        &pal,
+                                        Icon::Search,
+                                        tab.search.open,
+                                        "全文搜索所有幻灯片 (Ctrl+F)",
+                                    )
+                                    .clicked()
+                                    {
+                                        tab.search.open = !tab.search.open;
+                                        tab.search.focus_requested = tab.search.open;
+                                    }
+                                } else if let Some(pdf) = o.pdf_mut() {
+                                    if ui_kit::icon_button(
+                                        ui,
+                                        &pal,
+                                        Icon::Sidebar,
+                                        pdf.show_sidebar,
+                                        "显示/隐藏左侧缩略图与目录 (Ctrl+B)",
+                                    )
+                                    .clicked()
+                                    {
+                                        pdf.toggle_sidebar(&ctx);
+                                    }
+
+                                    if let Some(layout) = ui_kit::segmented_control(
+                                        ui,
+                                        &pal,
+                                        "office_pdf_layout_seg",
+                                        pdf.page_layout,
+                                        &[
+                                            (
+                                                PdfPageLayout::SinglePage,
+                                                Some(Icon::SinglePage),
+                                                if ultra_compact { "" } else { "单页" },
+                                                "单页模式 (快捷键 1)",
+                                            ),
+                                            (
+                                                PdfPageLayout::TwoPageSpread,
+                                                Some(Icon::DoublePage),
+                                                if ultra_compact { "" } else { "双页" },
+                                                "双页并排对照模式 (快捷键 2)",
+                                            ),
+                                        ],
+                                    ) {
+                                        pdf.set_page_layout(layout, &ctx);
+                                    }
+
+                                    let step = if pdf.page_layout == PdfPageLayout::TwoPageSpread {
+                                        2
+                                    } else {
+                                        1
+                                    };
+                                    let total = pdf.page_count().max(1);
+                                    Frame::NONE
+                                        .fill(pal.control_bg)
+                                        .stroke(Stroke::new(1.0, pal.border))
+                                        .corner_radius(CornerRadius::same(7))
+                                        .inner_margin(Margin::symmetric(2, 1))
+                                        .show(ui, |ui| {
+                                            ui.set_height(24.0);
+                                            ui.horizontal_centered(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 1.0;
+                                                if ui_kit::icon_button(
+                                                    ui,
+                                                    &pal,
+                                                    Icon::ChevronLeft,
+                                                    false,
+                                                    if is_slides {
+                                                        "上一张幻灯片 (← / PageUp)"
+                                                    } else {
+                                                        "上一页 (PageUp)"
+                                                    },
+                                                )
+                                                .clicked()
+                                                {
+                                                    let prev = (pdf.current_page + 1)
+                                                        .saturating_sub(step)
+                                                        .max(1);
+                                                    pdf.jump_to_page(prev, &ctx);
+                                                }
+                                                let te = ui.add_sized(
+                                                    [34.0, 20.0],
+                                                    egui::TextEdit::singleline(
+                                                        &mut pdf.page_jump_input,
+                                                    )
+                                                    .frame(Frame::NONE)
+                                                    .font(FontId::proportional(12.2))
+                                                    .align(egui::Align2::CENTER_CENTER),
+                                                );
+                                                if self.focus_page_input {
+                                                    te.request_focus();
+                                                    self.focus_page_input = false;
+                                                }
+                                                pdf.page_jump_editing = te.has_focus();
+                                                if te.lost_focus()
+                                                    && ui.input(|i| i.key_pressed(Key::Enter))
+                                                {
+                                                    if let Ok(p) =
+                                                        pdf.page_jump_input.trim().parse::<usize>()
+                                                    {
+                                                        pdf.jump_to_page(p, &ctx);
+                                                    }
+                                                }
+                                                ui.label(
+                                                    RichText::new(format!("/ {} ", total))
+                                                        .size(11.8)
+                                                        .color(pal.muted),
+                                                );
+                                                if ui_kit::icon_button(
+                                                    ui,
+                                                    &pal,
+                                                    Icon::ChevronRight,
+                                                    false,
+                                                    if is_slides {
+                                                        "下一张幻灯片 (→ / PageDown)"
+                                                    } else {
+                                                        "下一页 (PageDown)"
+                                                    },
+                                                )
+                                                .clicked()
+                                                {
+                                                    let next =
+                                                        (pdf.current_page + 1 + step).min(total);
+                                                    pdf.jump_to_page(next, &ctx);
+                                                }
+                                            });
+                                        });
+
+                                    ui_kit::toolbar_divider(ui, &pal);
+
+                                    if let Some(fit) = ui_kit::segmented_control(
+                                        ui,
+                                        &pal,
+                                        "office_pdf_fit_seg",
+                                        pdf.fit_mode,
+                                        &[
+                                            (
+                                                PdfFitMode::FitWidth,
+                                                Some(Icon::FitWidth),
+                                                if compact { "" } else { "适合宽度" },
+                                                "自动缩放以铺满窗口宽度 (快捷键 W)",
+                                            ),
+                                            (
+                                                PdfFitMode::FitPage,
+                                                Some(Icon::FitPage),
+                                                if compact { "" } else { "适合整页" },
+                                                "完整显示整页/整张幻灯片 (快捷键 F)",
+                                            ),
+                                        ],
+                                    ) {
+                                        match fit {
+                                            PdfFitMode::FitWidth => pdf.set_fit_width(&ctx),
+                                            PdfFitMode::FitPage => pdf.set_fit_page(&ctx),
+                                            PdfFitMode::Custom => {}
+                                        }
+                                    }
+
+                                    match ui_kit::zoom_capsule(
+                                        ui,
+                                        &pal,
+                                        "office_pdf_zoom",
+                                        pdf.zoom_percent(),
+                                        "缩小页面 (Alt+滚轮 / -)",
+                                        if is_slides {
+                                            "点击恢复适合整页 (F)"
+                                        } else {
+                                            "点击恢复适合宽度 (W)"
+                                        },
+                                        "放大页面 (Alt+滚轮 / +)",
+                                    ) {
+                                        ZoomAction::Out => pdf.zoom_by(1.0 / 1.2, None, &ctx),
+                                        ZoomAction::Reset => {
+                                            if is_slides {
+                                                pdf.set_fit_page(&ctx);
+                                            } else {
+                                                pdf.set_fit_width(&ctx);
+                                            }
+                                        }
+                                        ZoomAction::In => pdf.zoom_by(1.2, None, &ctx),
+                                        ZoomAction::None => {}
+                                    }
+
+                                    ui_kit::toolbar_divider(ui, &pal);
+
+                                    if ui_kit::icon_button(
+                                        ui,
+                                        &pal,
+                                        Icon::RotateCw,
+                                        false,
+                                        "顺时针旋转 90° (R / Shift+R)",
+                                    )
+                                    .clicked()
+                                    {
+                                        pdf.rotate_cw(&ctx);
+                                        if self.translator.is_popup_visible() {
+                                            self.translator.close_popup();
+                                        }
+                                    }
+
+                                    if ui_kit::tool_button(
+                                        ui,
+                                        &pal,
+                                        Some(Icon::BookOpen),
+                                        if compact { None } else { Some("极速引擎") },
+                                        false,
+                                        false,
+                                        "切回内置纯 Rust 极速渲染引擎",
+                                    )
+                                    .clicked()
+                                    {
+                                        want_fast_engine = true;
+                                    }
+
+                                    if ui_kit::icon_button(
+                                        ui,
+                                        &pal,
+                                        Icon::Refresh,
+                                        false,
+                                        "强制重新调用本机 Office / WPS 刷新原版排版缓存",
+                                    )
+                                    .clicked()
+                                    {
+                                        want_native_export = Some(true);
+                                    }
+
+                                    if ui_kit::icon_button(
+                                        ui,
+                                        &pal,
+                                        Icon::Search,
+                                        tab.search.open,
+                                        "全文搜索 (Ctrl+F)",
+                                    )
+                                    .clicked()
+                                    {
+                                        tab.search.open = !tab.search.open;
+                                        tab.search.focus_requested = tab.search.open;
+                                    }
+                                } else {
+                                    ui.label(
+                                        RichText::new("正在导出原版对照…")
+                                            .size(12.0)
+                                            .color(pal.muted),
+                                    );
+                                    if ui_kit::tool_button(
+                                        ui,
+                                        &pal,
+                                        Some(Icon::BookOpen),
+                                        Some("返回极速引擎"),
+                                        false,
+                                        false,
+                                        "取消等待并返回内置纯 Rust 极速渲染引擎",
+                                    )
+                                    .clicked()
+                                    {
+                                        want_fast_engine = true;
+                                    }
+                                }
+                                if want_fast_engine {
+                                    o.switch_to_fast_engine(self.theme, &ctx);
+                                } else if let Some(force) = want_native_export {
+                                    o.switch_to_native_export(force, self.theme, &ctx);
+                                }
+                            }
                             TabViewer::Text(t) => {
                                 if ui_kit::tool_button(
                                     ui,
@@ -1911,19 +3217,27 @@ impl PeekViewApp {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 5.0;
 
-                        if ui_kit::icon_button(
+                        if ui_kit::tool_button(
                             ui,
                             &pal,
-                            if self.fullscreen {
+                            Some(if self.fullscreen {
                                 Icon::ExitFullscreen
                             } else {
                                 Icon::Fullscreen
+                            }),
+                            if compact {
+                                None
+                            } else if self.fullscreen {
+                                Some("退出全屏")
+                            } else {
+                                Some("全屏")
                             },
                             self.fullscreen,
+                            false,
                             if self.fullscreen {
                                 "退出全屏 (F11 / Esc)"
                             } else {
-                                "切换全屏显示 (F11)"
+                                "切换全屏沉浸阅读 (F11；PPT 按 F5 / Shift+F5 进入放映)"
                             },
                         )
                         .clicked()
@@ -2009,6 +3323,9 @@ impl PeekViewApp {
         }
         if want_fullscreen {
             self.toggle_fullscreen(&ctx);
+        }
+        if let Some(from_beg) = want_start_present {
+            self.start_slides_presentation(from_beg, &ctx);
         }
         if want_translate_settings {
             self.translator.open_settings();
@@ -2113,6 +3430,12 @@ impl PeekViewApp {
                                     TabViewer::Table(t) => {
                                         t.jump_search_match(-1, &mut tab.search, ctx)
                                     }
+                                    TabViewer::Spreadsheet(s) => {
+                                        s.jump_search_match(-1, &mut tab.search, ctx)
+                                    }
+                                    TabViewer::Office(o) => {
+                                        o.jump_search_match(-1, &mut tab.search, ctx)
+                                    }
                                     TabViewer::Text(t) => {
                                         t.jump_search_match(-1, &mut tab.search, ctx)
                                     }
@@ -2137,6 +3460,12 @@ impl PeekViewApp {
                                     }
                                     TabViewer::Table(t) => {
                                         t.jump_search_match(1, &mut tab.search, ctx)
+                                    }
+                                    TabViewer::Spreadsheet(s) => {
+                                        s.jump_search_match(1, &mut tab.search, ctx)
+                                    }
+                                    TabViewer::Office(o) => {
+                                        o.jump_search_match(1, &mut tab.search, ctx)
                                     }
                                     TabViewer::Text(t) => {
                                         t.jump_search_match(1, &mut tab.search, ctx)
@@ -2495,6 +3824,9 @@ impl PeekViewApp {
                             for (label, col) in [
                                 ("PDF 论文", Color32::from_rgb(225, 29, 72)),
                                 ("SVG / PNG / TIFF", Color32::from_rgb(14, 165, 233)),
+                                ("Excel / ODS", Color32::from_rgb(5, 150, 105)),
+                                ("Word (.docx)", Color32::from_rgb(37, 99, 235)),
+                                ("PowerPoint (.pptx)", Color32::from_rgb(234, 88, 12)),
                                 ("Markdown", Color32::from_rgb(139, 92, 246)),
                                 ("TSV / CSV 大表", Color32::from_rgb(16, 185, 129)),
                                 ("TXT / 日志", Color32::from_rgb(100, 116, 139)),
@@ -2524,9 +3856,9 @@ impl PeekViewApp {
                                     .show(ui, |ui| {
                                         for (k, desc) in [
                                             ("Alt / Ctrl / Shift + 滚轮", "放大缩小 / 左右移动 / 上下移动"),
-                                            ("单按 Ctrl · Ctrl+Alt+T", "翻译 PDF 选区或鼠标所在段落"),
-                                            ("Ctrl+Tab · Ctrl+\\ · 1 / 2", "切换标签 · 左右分屏 · PDF 单/双页"),
-                                            ("I 键", "明亮 · 护眼 · 夜间全局切换（自动记住）"),
+                                            ("F5 / Shift+F5 · F11 / Esc", "PPT 全屏放映（激光笔 L / 黑屏 B / 概览 G）· 全局全屏"),
+                                            ("单按 Ctrl · Ctrl+Alt+T", "翻译 PDF / Word / PPT 选区或悬停段落"),
+                                            ("Ctrl+Tab · Ctrl+\\ · I 键", "切换标签 · 左右分屏 · 明亮/护眼/夜间主题"),
                                         ] {
                                             ui.label(
                                                 RichText::new(k)
@@ -2584,6 +3916,14 @@ impl PeekViewApp {
             TabViewer::Table(t) => {
                 animating |= t.ui(ui, theme, &mut tab.search, wheel);
                 first_readable = true;
+            }
+            TabViewer::Spreadsheet(s) => {
+                s.ui(ui, theme, &mut tab.search, wheel);
+                first_readable = s.has_rendered;
+            }
+            TabViewer::Office(o) => {
+                animating |= o.ui(ui, theme, &mut tab.search, wheel, translate_highlights);
+                first_readable = o.has_rendered;
             }
             TabViewer::Text(t) => {
                 t.ui(ui, theme, &mut tab.search, wheel);
@@ -2764,6 +4104,16 @@ impl eframe::App for PeekViewApp {
                 TabViewer::Table(t) => {
                     animating |= t.poll(&ctx, dt, &mut tab.search);
                 }
+                TabViewer::Spreadsheet(s) => {
+                    animating |= s.poll(&ctx, dt, &mut tab.search);
+                }
+                TabViewer::Office(o) => {
+                    let (anim, ready) = o.poll(&ctx, dt, &mut tab.search);
+                    animating |= anim;
+                    if ready && is_focused {
+                        self.perf.mark_first_readable();
+                    }
+                }
                 TabViewer::Text(t) => {
                     animating |= t.poll(&mut tab.search);
                 }
@@ -2795,6 +4145,7 @@ impl eframe::App for PeekViewApp {
                     }
                     TabViewer::Pdf(pdf) => pdf.scroll_by_delta(28.0, &ctx),
                     TabViewer::Table(t) => t.scroll_by_delta(48.0, &ctx),
+                    TabViewer::Spreadsheet(s) => s.scroll_by_delta(48.0, &ctx),
                     _ => {}
                 }
             }
@@ -2802,15 +4153,23 @@ impl eframe::App for PeekViewApp {
             ctx.request_repaint();
         }
 
-        let show_chrome = if !self.fullscreen {
+        let presenting_now = self.is_slides_presenting();
+        let show_chrome = if presenting_now {
+            self.fullscreen_chrome_open = false;
+            false
+        } else if !self.fullscreen {
+            self.fullscreen_chrome_open = false;
             true
         } else {
-            ctx.input(|i| {
-                i.pointer
-                    .hover_pos()
-                    .map(|p| p.y < 36.0)
-                    .unwrap_or(false)
-            })
+            let py = ctx.input(|i| i.pointer.hover_pos().map(|p| p.y));
+            if let Some(y) = py {
+                if y < 22.0 {
+                    self.fullscreen_chrome_open = true;
+                } else if y > 94.0 {
+                    self.fullscreen_chrome_open = false;
+                }
+            }
+            self.fullscreen_chrome_open
         };
 
         if show_chrome {
@@ -2819,7 +4178,7 @@ impl eframe::App for PeekViewApp {
             self.draw_tab_bar(ui);
         }
 
-        if !self.fullscreen {
+        if !self.fullscreen && !presenting_now {
             self.draw_status_bar(ui);
         }
 
@@ -2837,21 +4196,26 @@ impl eframe::App for PeekViewApp {
             }
         });
         if let (Some(pos), Some(_)) = (click_pos, self.split_tab) {
-            if self.right_pane_rect.contains(pos) && !self.split_focus_right {
-                self.split_focus_right = true;
-                title_changed = true;
-            } else if self.left_pane_rect.contains(pos) && self.split_focus_right {
-                self.split_focus_right = false;
-                title_changed = true;
+            if !presenting_now {
+                if self.right_pane_rect.contains(pos) && !self.split_focus_right {
+                    self.split_focus_right = true;
+                    title_changed = true;
+                } else if self.left_pane_rect.contains(pos) && self.split_focus_right {
+                    self.split_focus_right = false;
+                    title_changed = true;
+                }
             }
         }
 
         let hover_pos = ui.input(|i| i.pointer.hover_pos());
 
-        // Render Split Right Pane (if enabled) BEFORE CentralPanel so CentralPanel cleanly fills Left Pane!
-        let valid_split = self
-            .split_tab
-            .filter(|&r| r < self.tabs.len() && r != self.primary_tab);
+        // Render Split Right Pane (if enabled & not in fullscreen PPT presentation) BEFORE CentralPanel
+        let valid_split = if presenting_now {
+            None
+        } else {
+            self.split_tab
+                .filter(|&r| r < self.tabs.len() && r != self.primary_tab)
+        };
         if let Some(right_idx) = valid_split {
             let right_focused = self.split_focus_right;
             let right_wheel = if hover_pos
@@ -2916,7 +4280,13 @@ impl eframe::App for PeekViewApp {
                     self.draw_empty_home(ui);
                     return;
                 }
-                let left_idx = self.primary_tab.min(self.tabs.len() - 1);
+                let left_idx = if presenting_now {
+                    self.focused_tab_idx()
+                        .unwrap_or(self.primary_tab)
+                        .min(self.tabs.len() - 1)
+                } else {
+                    self.primary_tab.min(self.tabs.len() - 1)
+                };
                 let left_focused = valid_split.is_none() || !self.split_focus_right;
                 let left_wheel = if valid_split.is_none()
                     || hover_pos
@@ -2961,6 +4331,46 @@ impl eframe::App for PeekViewApp {
                 title_changed |= t_chg;
             });
         self.left_pane_rect = left_panel_resp.response.rect;
+
+        // Drain viewer-initiated presentation & toast requests cleanly
+        let mut req_start_present: Option<bool> = None;
+        let mut req_exit_present = false;
+        let mut viewer_toast: Option<String> = None;
+        for tab in &mut self.tabs {
+            match &mut tab.viewer {
+                TabViewer::Office(o) => {
+                    if let Some(s) = o.slides_mut() {
+                        if let Some(from_beg) = s.take_present_start_request() {
+                            req_start_present = Some(from_beg);
+                        }
+                        if s.take_present_exit_request() {
+                            req_exit_present = true;
+                        }
+                        if let Some(msg) = s.take_pending_toast() {
+                            viewer_toast = Some(msg);
+                        }
+                    } else if let Some(w) = o.word_mut() {
+                        if let Some(msg) = w.take_pending_toast() {
+                            viewer_toast = Some(msg);
+                        }
+                    }
+                }
+                TabViewer::Spreadsheet(xls) => {
+                    if let Some(msg) = xls.take_pending_toast() {
+                        viewer_toast = Some(msg);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if req_exit_present {
+            self.exit_slides_presentation(&ctx);
+        } else if let Some(from_beg) = req_start_present {
+            self.start_slides_presentation(from_beg, &ctx);
+        }
+        if let Some(msg) = viewer_toast {
+            self.show_toast(msg);
+        }
 
         if mark_readable {
             self.perf.mark_first_readable();

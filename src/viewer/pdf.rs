@@ -15,8 +15,8 @@ use crate::ui_kit;
 use crate::viewer::{ModifierWheel, SearchState};
 use crossbeam_channel::{Receiver, Sender, select_biased, unbounded};
 use egui::{
-    Align, Color32, ColorImage, Context, CursorIcon, FontId, Frame, Margin, Pos2,
-    Rect, RichText, ScrollArea, Sense, Stroke, TextureHandle, TextureOptions, Ui, Vec2,
+    Align, Color32, ColorImage, Context, CornerRadius, CursorIcon, FontId, Frame, Margin, Pos2,
+    Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, Vec2,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -773,6 +773,8 @@ pub struct PdfViewer {
     target_scroll_y: f64,
     scroll_x: f64,
     target_scroll_x: f64,
+    dragging_vscroll: Option<f32>,
+    dragging_hscroll: Option<f32>,
     last_zoom_change: Instant,
     last_viewport_rect: Rect,
 
@@ -925,6 +927,8 @@ impl PdfViewer {
             target_scroll_y: 0.0,
             scroll_x: 0.0,
             target_scroll_x: 0.0,
+            dragging_vscroll: None,
+            dragging_hscroll: None,
             last_zoom_change: Instant::now() - Duration::from_secs(1),
             last_viewport_rect: Rect::NOTHING,
             current_page: 0,
@@ -2313,7 +2317,23 @@ impl PdfViewer {
             self.draw_sidebar(ui, theme);
         }
 
-        let rect = ui.available_rect_before_wrap();
+        let outer_rect = ui.available_rect_before_wrap();
+        const SB_SIZE: f32 = 13.0;
+        let prelim_total_h = self.total_doc_height(self.zoom);
+        let has_vscroll = !self.page_sizes.is_empty()
+            && prelim_total_h > (outer_rect.height() as f64 - SB_SIZE as f64).max(1.0);
+        let prelim_w = (outer_rect.width() - if has_vscroll { SB_SIZE } else { 0.0 }).max(60.0);
+        let has_hscroll = !self.page_sizes.is_empty()
+            && self.max_scroll_x(self.zoom, prelim_w) > 1.0;
+        let sb_right = if has_vscroll { SB_SIZE } else { 0.0 };
+        let sb_bottom = if has_hscroll { SB_SIZE } else { 0.0 };
+        let rect = Rect::from_min_max(
+            outer_rect.min,
+            Pos2::new(
+                (outer_rect.max.x - sb_right).max(outer_rect.min.x + 60.0),
+                (outer_rect.max.y - sb_bottom).max(outer_rect.min.y + 60.0),
+            ),
+        );
         let size_changed = (rect.size() - self.last_viewport_rect.size()).length() > 1.0;
         self.last_viewport_rect = rect;
 
@@ -2689,48 +2709,224 @@ impl PdfViewer {
             }
         }
 
-        // Sleek draggable vertical scrollbar.
-        if max_y > 1.0 {
-            let track_w = 10.0;
-            let track_rect = Rect::from_min_max(
-                Pos2::new(rect.max.x - track_w - 2.0, rect.min.y + 4.0),
-                Pos2::new(rect.max.x - 2.0, rect.max.y - 4.0),
+        // Strictly disjoint 13px clickable & draggable vertical + horizontal scrollbars
+        let full_painter = ui.painter_at(outer_rect);
+        let (sb_hover_pos, sb_interact_pos, sb_pressed, sb_down) = ui.input(|i| {
+            (
+                i.pointer.hover_pos(),
+                i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()),
+                i.pointer.primary_pressed(),
+                i.pointer.primary_down(),
+            )
+        });
+
+        if has_vscroll && max_y > 1.0 {
+            let vtrack = Rect::from_min_max(
+                Pos2::new(rect.max.x, outer_rect.min.y),
+                Pos2::new(outer_rect.max.x, rect.max.y),
             );
-            let thumb_h = ((rect.height() as f64 / total_h.max(1.0)) as f32 * track_rect.height())
-                .clamp(28.0, track_rect.height());
+            let _ = ui.allocate_rect(vtrack, Sense::hover());
+            let pad = 2.0;
+            let usable_h = (vtrack.height() - pad * 2.0).max(1.0);
+            let ratio = (rect.height() as f64 / total_h.max(1.0)).clamp(0.04, 1.0) as f32;
+            let thumb_h = (usable_h * ratio).clamp(30.0, usable_h);
+            let travel = (usable_h - thumb_h).max(0.0);
             let frac = (self.scroll_y / max_y).clamp(0.0, 1.0) as f32;
-            let thumb_y = track_rect.min.y + frac * (track_rect.height() - thumb_h);
+            let thumb_y = vtrack.min.y + pad + frac * travel;
             let thumb_rect = Rect::from_min_size(
-                Pos2::new(track_rect.min.x + 1.0, thumb_y),
-                Vec2::new(track_w - 2.0, thumb_h),
+                Pos2::new(vtrack.min.x + 2.0, thumb_y),
+                Vec2::new((SB_SIZE - 4.0).max(4.0), thumb_h),
             );
 
-            let sb_resp =
-                ui.interact(track_rect, ui.scope_id().with("pdf_vscroll"), Sense::click_and_drag());
-            if sb_resp.dragged() || sb_resp.clicked() {
-                if let Some(pos) = sb_resp.interact_pointer_pos() {
-                    let f = ((pos.y - track_rect.min.y - thumb_h * 0.5)
-                        / (track_rect.height() - thumb_h).max(1.0))
-                    .clamp(0.0, 1.0) as f64;
-                    self.scroll_y = f * max_y;
-                    self.target_scroll_y = self.scroll_y;
-                    animating = true;
-                    ctx.request_repaint();
+            let mut v_hovered = false;
+            if self.dragging_vscroll.is_none() && self.dragging_hscroll.is_none() {
+                if let Some(p) = sb_hover_pos {
+                    if vtrack.contains(p) {
+                        v_hovered = true;
+                        ui.set_cursor_icon(CursorIcon::PointingHand);
+                        if sb_pressed {
+                            if thumb_rect.contains(p) {
+                                self.dragging_vscroll = Some(p.y - thumb_y);
+                            } else {
+                                let grab = thumb_h * 0.5;
+                                let f = if travel > 0.5 {
+                                    ((p.y - grab - (vtrack.min.y + pad)) / travel).clamp(0.0, 1.0)
+                                        as f64
+                                } else {
+                                    0.0
+                                };
+                                self.scroll_y = f * max_y;
+                                self.target_scroll_y = self.scroll_y;
+                                self.dragging_vscroll = Some(grab);
+                                animating = true;
+                                ctx.request_repaint();
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(grab) = self.dragging_vscroll {
+                v_hovered = true;
+                ui.set_cursor_icon(CursorIcon::Grabbing);
+                if sb_down {
+                    if let Some(p) = sb_interact_pos {
+                        let f = if travel > 0.5 {
+                            ((p.y - grab - (vtrack.min.y + pad)) / travel).clamp(0.0, 1.0) as f64
+                        } else {
+                            0.0
+                        };
+                        self.scroll_y = f * max_y;
+                        self.target_scroll_y = self.scroll_y;
+                        animating = true;
+                        ctx.request_repaint();
+                    }
+                } else {
+                    self.dragging_vscroll = None;
                 }
             }
 
-            let thumb_col = if sb_resp.hovered() || sb_resp.dragged() {
-                if dark_mode {
-                    Color32::from_rgba_unmultiplied(180, 190, 205, 190)
-                } else {
-                    Color32::from_rgba_unmultiplied(100, 110, 125, 180)
-                }
+            full_painter.rect_filled(vtrack, 0.0, pal.sidebar_bg);
+            full_painter.vline(
+                vtrack.min.x + 0.5,
+                vtrack.min.y..=vtrack.max.y,
+                Stroke::new(1.0, pal.border),
+            );
+            let thumb_col = if self.dragging_vscroll.is_some() {
+                pal.accent
+            } else if v_hovered {
+                pal.muted.gamma_multiply(0.9)
             } else if dark_mode {
-                Color32::from_rgba_unmultiplied(140, 150, 165, 110)
+                Color32::from_rgba_unmultiplied(150, 160, 178, 150)
             } else {
-                Color32::from_rgba_unmultiplied(120, 130, 145, 110)
+                Color32::from_rgba_unmultiplied(120, 130, 145, 145)
             };
-            painter.rect_filled(thumb_rect, 4.0, thumb_col);
+            full_painter.rect_filled(thumb_rect, 4.0, thumb_col);
+
+            // Floating page indicator bubble while dragging vertical scrollbar
+            if self.dragging_vscroll.is_some() {
+                let pill_text = format!(
+                    "第 {} / {} 页",
+                    self.current_page + 1,
+                    self.page_sizes.len().max(1)
+                );
+                let pill_w = (pill_text.chars().count() as f32 * 8.5 + 20.0).max(82.0);
+                let pill_h = 24.0;
+                let py = thumb_rect
+                    .center()
+                    .y
+                    .clamp(rect.min.y + 18.0, rect.max.y - 18.0);
+                let pill_r = Rect::from_center_size(
+                    Pos2::new(vtrack.min.x - pill_w * 0.5 - 8.0, py),
+                    Vec2::new(pill_w, pill_h),
+                );
+                full_painter.rect_filled(pill_r, CornerRadius::same(6), pal.header_bg);
+                full_painter.rect_stroke(
+                    pill_r,
+                    CornerRadius::same(6),
+                    Stroke::new(1.0, pal.accent),
+                    StrokeKind::Inside,
+                );
+                full_painter.text(
+                    pill_r.center(),
+                    egui::Align2::CENTER_CENTER,
+                    pill_text,
+                    FontId::proportional(11.8),
+                    pal.text,
+                );
+            }
+        } else {
+            self.dragging_vscroll = None;
+        }
+
+        if has_hscroll && max_x_pan > 1.0 {
+            let htrack = Rect::from_min_max(
+                Pos2::new(outer_rect.min.x, rect.max.y),
+                Pos2::new(rect.max.x, outer_rect.max.y),
+            );
+            let _ = ui.allocate_rect(htrack, Sense::hover());
+            let pad = 2.0;
+            let usable_w = (htrack.width() - pad * 2.0).max(1.0);
+            let span_w = (rect.width() as f64 + max_x_pan * 2.0).max(1.0);
+            let ratio = (rect.width() as f64 / span_w).clamp(0.06, 1.0) as f32;
+            let thumb_w = (usable_w * ratio).clamp(36.0, usable_w);
+            let travel = (usable_w - thumb_w).max(0.0);
+            let frac = ((self.scroll_x + max_x_pan) / (max_x_pan * 2.0)).clamp(0.0, 1.0) as f32;
+            let thumb_x = htrack.min.x + pad + frac * travel;
+            let thumb_rect = Rect::from_min_size(
+                Pos2::new(thumb_x, htrack.min.y + 2.0),
+                Vec2::new(thumb_w, (SB_SIZE - 4.0).max(4.0)),
+            );
+
+            let mut h_hovered = false;
+            if self.dragging_hscroll.is_none() && self.dragging_vscroll.is_none() {
+                if let Some(p) = sb_hover_pos {
+                    if htrack.contains(p) {
+                        h_hovered = true;
+                        ui.set_cursor_icon(CursorIcon::PointingHand);
+                        if sb_pressed {
+                            if thumb_rect.contains(p) {
+                                self.dragging_hscroll = Some(p.x - thumb_x);
+                            } else {
+                                let grab = thumb_w * 0.5;
+                                let f = if travel > 0.5 {
+                                    ((p.x - grab - (htrack.min.x + pad)) / travel).clamp(0.0, 1.0)
+                                        as f64
+                                } else {
+                                    0.5
+                                };
+                                self.scroll_x = -max_x_pan + f * (max_x_pan * 2.0);
+                                self.target_scroll_x = self.scroll_x;
+                                self.dragging_hscroll = Some(grab);
+                                animating = true;
+                                ctx.request_repaint();
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(grab) = self.dragging_hscroll {
+                h_hovered = true;
+                ui.set_cursor_icon(CursorIcon::Grabbing);
+                if sb_down {
+                    if let Some(p) = sb_interact_pos {
+                        let f = if travel > 0.5 {
+                            ((p.x - grab - (htrack.min.x + pad)) / travel).clamp(0.0, 1.0) as f64
+                        } else {
+                            0.5
+                        };
+                        self.scroll_x = -max_x_pan + f * (max_x_pan * 2.0);
+                        self.target_scroll_x = self.scroll_x;
+                        animating = true;
+                        ctx.request_repaint();
+                    }
+                } else {
+                    self.dragging_hscroll = None;
+                }
+            }
+
+            full_painter.rect_filled(htrack, 0.0, pal.sidebar_bg);
+            full_painter.hline(
+                htrack.min.x..=htrack.max.x,
+                htrack.min.y + 0.5,
+                Stroke::new(1.0, pal.border),
+            );
+            let hcol = if self.dragging_hscroll.is_some() {
+                pal.accent
+            } else if h_hovered {
+                pal.muted.gamma_multiply(0.9)
+            } else if dark_mode {
+                Color32::from_rgba_unmultiplied(150, 160, 178, 150)
+            } else {
+                Color32::from_rgba_unmultiplied(120, 130, 145, 145)
+            };
+            full_painter.rect_filled(thumb_rect, 4.0, hcol);
+        } else {
+            self.dragging_hscroll = None;
+        }
+
+        if has_vscroll && has_hscroll {
+            let corner = Rect::from_min_max(Pos2::new(rect.max.x, rect.max.y), outer_rect.max);
+            full_painter.rect_filled(corner, 0.0, pal.sidebar_bg);
         }
 
         if self.last_zoom_change.elapsed() < Duration::from_millis(80)

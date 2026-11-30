@@ -19,6 +19,30 @@ gif = "0.14"
 zune-jpeg = { version = "0.5", default-features = false, features = ["std"] }
 resvg = "0.50"
 pulldown-cmark = { version = "0.13", default-features = false }
+kurbo = "0.13"
+
+# High-fidelity pure-Rust Office engines (MIT OR Apache-2.0) from storytold/ArtCraft
+deckcraft-geom = { git = "https://github.com/storytold/deckcraft", rev = "03365c2d7f5b26c26f96689a6b1a1778c8d789b4" }
+deckcraft-model = { git = "https://github.com/storytold/deckcraft", rev = "03365c2d7f5b26c26f96689a6b1a1778c8d789b4" }
+deckcraft-fonts = { git = "https://github.com/storytold/deckcraft", rev = "03365c2d7f5b26c26f96689a6b1a1778c8d789b4" }
+deckcraft-text = { git = "https://github.com/storytold/deckcraft", rev = "03365c2d7f5b26c26f96689a6b1a1778c8d789b4" }
+deckcraft-pptx = { git = "https://github.com/storytold/deckcraft", rev = "03365c2d7f5b26c26f96689a6b1a1778c8d789b4" }
+deckcraft-ppt = { git = "https://github.com/storytold/deckcraft", rev = "03365c2d7f5b26c26f96689a6b1a1778c8d789b4" }
+deckcraft-render = { git = "https://github.com/storytold/deckcraft", rev = "03365c2d7f5b26c26f96689a6b1a1778c8d789b4" }
+
+wordcraft-geom = { git = "https://github.com/storytold/wordcraft", rev = "aaaeff2b94af7ae0c2395f17f78e59ffab1917fc" }
+wordcraft-doc = { git = "https://github.com/storytold/wordcraft", rev = "aaaeff2b94af7ae0c2395f17f78e59ffab1917fc" }
+wordcraft-fonts = { git = "https://github.com/storytold/wordcraft", rev = "aaaeff2b94af7ae0c2395f17f78e59ffab1917fc" }
+wordcraft-docx = { git = "https://github.com/storytold/wordcraft", rev = "aaaeff2b94af7ae0c2395f17f78e59ffab1917fc" }
+wordcraft-docbin = { git = "https://github.com/storytold/wordcraft", rev = "aaaeff2b94af7ae0c2395f17f78e59ffab1917fc" }
+wordcraft-layout = { git = "https://github.com/storytold/wordcraft", rev = "aaaeff2b94af7ae0c2395f17f78e59ffab1917fc" }
+wordcraft-render = { git = "https://github.com/storytold/wordcraft", rev = "aaaeff2b94af7ae0c2395f17f78e59ffab1917fc" }
+
+gridcraft-core = { git = "https://github.com/storytold/gridcraft", rev = "9a1e05f442cb9e8cc00e575d75a96c4c779f6430" }
+gridcraft-model = { git = "https://github.com/storytold/gridcraft", rev = "9a1e05f442cb9e8cc00e575d75a96c4c779f6430" }
+gridcraft-numfmt = { git = "https://github.com/storytold/gridcraft", rev = "9a1e05f442cb9e8cc00e575d75a96c4c779f6430" }
+gridcraft-xlsx = { git = "https://github.com/storytold/gridcraft", rev = "9a1e05f442cb9e8cc00e575d75a96c4c779f6430" }
+
 memmap2 = "0.9"
 memchr = "2"
 encoding_rs = "0.8"
@@ -33,6 +57,10 @@ serde_json = "1"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
     "Win32_System_Pipes",
     "Win32_System_IO",
     "Win32_System_LibraryLoader",
@@ -47,6 +75,9 @@ windows-sys = { version = "0.61", features = [
     "Win32_Networking_WinHttp",
 ] }
 
+[dev-dependencies]
+zip = { version = "9", default-features = false, features = ["deflate"] }
+
 [profile.dev]
 debug = "line-tables-only"
 
@@ -57,9 +88,23 @@ debug = false
 [profile.release]
 opt-level = 2
 lto = "thin"
-codegen-units = 1
+codegen-units = 16
 strip = true
 panic = "abort"
+
+[patch.crates-io]
+# Upstream epaint 0.37.0 calls vello_cpu::RenderContext::new() without `num_threads: 0` or `flush()`,
+# which panics ("attempted to rasterize before flushing") when deckcraft-render / wordcraft-render
+# unify vello_cpu's `multithreading` feature. Storytold's patched egui/epaint 0.37.0 fixes this cleanly.
+ecolor = { git = "https://github.com/storytold/egui.git", rev = "b9770908e0f304896f9658d239a7b29cf8af1564" }
+emath = { git = "https://github.com/storytold/egui.git", rev = "b9770908e0f304896f9658d239a7b29cf8af1564" }
+epaint = { git = "https://github.com/storytold/egui.git", rev = "b9770908e0f304896f9658d239a7b29cf8af1564" }
+epaint_default_fonts = { git = "https://github.com/storytold/egui.git", rev = "b9770908e0f304896f9658d239a7b29cf8af1564" }
+egui = { git = "https://github.com/storytold/egui.git", rev = "b9770908e0f304896f9658d239a7b29cf8af1564" }
+egui-winit = { git = "https://github.com/storytold/egui.git", rev = "b9770908e0f304896f9658d239a7b29cf8af1564" }
+egui_glow = { git = "https://github.com/storytold/egui.git", rev = "b9770908e0f304896f9658d239a7b29cf8af1564" }
+eframe = { git = "https://github.com/storytold/egui.git", rev = "b9770908e0f304896f9658d239a7b29cf8af1564" }
+winit = { git = "https://github.com/storytold/winit.git", rev = "a517b3846ee8457d84ee4975110bfda6797c44dc" }
 
 [profile.release.package.png]
 opt-level = 3

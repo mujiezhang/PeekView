@@ -527,6 +527,7 @@ impl MarkdownViewer {
         let scroll_target = self.scroll_to_block.take();
 
         ScrollArea::both()
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let avail = ui.available_width();

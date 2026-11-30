@@ -2,9 +2,13 @@
 
 pub mod image;
 pub mod markdown;
+pub mod office;
 pub mod pdf;
+pub mod slides;
+pub mod spreadsheet;
 pub mod table;
 pub mod text;
+pub mod word;
 
 /// Shared search bar state driven from the main app chrome and consumed by active viewers.
 #[derive(Clone, Debug, Default)]
