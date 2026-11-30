@@ -3,6 +3,7 @@
   <h1>PeekView</h1>
   <p><strong>极速、轻量的 Windows 10/11 原生本地文件查看器与学术阅读工具（Rust）</strong></p>
   <p>
+    <a href="https://github.com/mujiezhang/PeekView/releases"><img src="https://img.shields.io/github/v/release/mujiezhang/PeekView?style=flat-square&label=Release" alt="Latest Release" /></a>
     <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D4?style=flat-square&logo=windows" alt="Windows x64" />
     <img src="https://img.shields.io/badge/Built%20with-Rust-DEA584?style=flat-square&logo=rust" alt="Rust" />
     <img src="https://img.shields.io/badge/License-MIT-2EA043?style=flat-square" alt="MIT License" />
@@ -16,7 +17,7 @@
 
 无需安装 Rust 或任何运行库，下载绿色版压缩包即可直接运行：
 
-1. 前往本仓库右侧的 **[Releases](../../releases)** 页面，下载最新版的 `PeekView-vX.Y.Z-windows-x64.zip`。
+1. 前往本仓库的 **[Releases](https://github.com/mujiezhang/PeekView/releases)** 页面，下载最新版的 `PeekView-vX.Y.Z-windows-x64.zip`。
 2. 解压到任意常用目录（例如 `D:\Tools\PeekView\`，保持 `peekview.exe` 与 `pdfium.dll` 在同一文件夹内）。
 3. 双击 **`peekview.exe`** 启动，或直接将任意文件（支持一次拖入多个）拖进窗口即可阅读。
 
@@ -41,18 +42,18 @@ powershell -ExecutionPolicy Bypass -File .\register_open_with.ps1
 - **缩放与旋转不变的精准划词**：支持中英文、公式、单页/双页跨页及旋转后的鼠标拖选、双击选词、三击选行与 `Ctrl+C` 复制。
 - **侧边预览与全文检索**：`Ctrl+B` 切换缩略图与 PDF 书签大纲，`Ctrl+F` 全文搜索高亮跳转，`Ctrl+G` 快速跳页。
 
-### 2. 内置独立双向 AI 翻译（悬停段落 + 划词即译）
-无需安装浏览器扩展或第三方代理进程，完全内置于 PeekView（原生 Windows WinHTTP 实时流式输出 + 128 条 LRU 本地缓存）：
+### 2. 内置独立双向学术翻译（无需划词/复制，单键即译）
+无需安装浏览器扩展或第三方翻译插件，完全内置于 PeekView（原生 Windows WinHTTP 实时流式输出 + 128 条 LRU 本地缓存）；**学术翻译需用户自行配置大模型接口**（见下方配置指南，支持任意 OpenAI 兼容接口）：
 
+- **无需划词、无需复制，单个快捷键即可翻译**：
+  - **无选区时**：看论文只需将鼠标移到任意 PDF 段落上，**单按一下 `Ctrl` 键**（按下后直接松开）即可自动识别并高亮整段原文，在段落旁原地弹出流式译文卡（亦支持 `Ctrl+Alt+T`，完全不干扰 `Ctrl+C`、`Ctrl+F`、`Ctrl+W`、`Ctrl+滚轮` 等组合操作）；
+  - **有选区时**：划选任意词句后单按 `Ctrl` 或 `Ctrl+Alt+T` 立即翻译所选文本；
+  - 译文卡支持自由拖拽定位、`跟随` 恢复自动避让原文、`固定` 图钉、展开 `原文`、一键 `重译`、`复制`、拖拉宽窄与卡片内快捷切换模型。
 - **默认智能双向互译（`自动 中↔英`）**：
   - 遇到**英文或其他外文段落**，自动翻译为流畅的**学术简体中文**；
   - 遇到**中文段落**（即使内嵌 `scRNA-seq`、`TP53`、`CD8+ T`、`p < 0.05` 等英文专业符号），自动翻译为地道的**学术英文**；
   - 译文浮窗标题栏提供 **一键 `中→英` / `英→中` 翻转按钮**，中英混排段落可随时瞬间切换方向；
   - 翻译设置支持 4 档策略：`自动 中↔英`（默认）｜`译为中文`｜`译为英文`｜`其他`（自定义任意语种，如 `日本語`、`Français`）。
-- **丝滑的悬停整段翻译**：
-  - **无选区时**：鼠标停在任意 PDF 段落上，**单按一下 `Ctrl`**（完整放开）即可自动识别并高亮整段原文，在段落旁弹出流式译文卡（完全不干扰 `Ctrl+C`、`Ctrl+F`、`Ctrl+W`、`Ctrl+滚轮` 等组合操作）；
-  - **有选区时**：划选任意片段后单按 `Ctrl` 或 `Ctrl+Alt+T` 立即翻译所选文本；
-  - 译文卡支持自由拖拽定位、`跟随` 恢复自动避让原文、`固定` 图钉、展开 `原文`、一键 `重译`、`复制`、拖拉宽窄与卡片内快捷切换模型。
 - **兼容主流大模型与本地模型**：
   - 内置 5 套一键模板：**OpenAI**、**DeepSeek**、**阿里云 DashScope**、**本地 Ollama**、**LM Studio**，并支持任意 OpenAI-compatible 接口；
   - 支持 `/models` 自动拉取模型列表与一键「测试连接」；
@@ -81,15 +82,25 @@ powershell -ExecutionPolicy Bypass -File .\register_open_with.ps1
 
 ---
 
-## 内置翻译配置指南（首次使用 30 秒搞定）
+## 内置学术翻译配置指南（需自行配置模型，30 秒搞定）
+
+PeekView 不内置任何 API Key，也不绑定特定收费服务；使用内置学术翻译前，需要用户**自行配置任意 OpenAI 兼容的模型接口**。
+
+> [!TIP]
+> **推荐模型与高性价比使用方案**：
+> - **推荐模型**：优先推荐 **`DeepSeek Flash`**（如 `deepseek-flash`），学术中英互译响应快、术语还原准确，配合流式输出几乎秒出译文。
+> - **日常够用方案**：可以通过 **WorkBuddy** 每日签到领取 **100 积分**，再通过 **Magpie** 转发为本地 OpenAI 兼容接口（例如 `http://127.0.0.1:<端口>/v1`）填入 PeekView 中使用——日常阅读英文文献与中英互译完全够用，非常方便。
+> - **极简交互**：配置好后阅读 PDF 时**无需划词、无需复制**，将鼠标悬停在目标段落上，**单按一个快捷键（默认单按 `Ctrl`）**即可原地流式翻译。
+
+### 配置步骤
 
 1. 点击工具栏的 **`翻译`** 按钮（或译文卡片右上角的齿轮图标）打开「PeekView 翻译设置」。
-2. 点击右上角 **`+ 新增接口`**，可直接点选常用模板（如 `DeepSeek`、`OpenAI`、`阿里云 DashScope`、`本地 Ollama`、`LM Studio`），或手动输入自定义 `Base URL`。
-3. 填写 **`API Key`**（本机 Ollama / LM Studio 等本地服务可留空）。
-4. 点击 **`获取模型`** 自动拉取可用模型列表，点选你常用的模型（或手动输入模型名）。
+2. 点击右上角 **`+ 新增接口`**，可直接点选常用模板（如 `DeepSeek`、`OpenAI`、`阿里云 DashScope`、`本地 Ollama`、`LM Studio`），或手动输入自定义 `Base URL`（如 Magpie 本地转发地址 `http://127.0.0.1:<端口>/v1`）。
+3. 填写 **`API Key`**（若使用本机转发服务、Ollama 或 LM Studio 等本地地址，通常可直接留空）。
+4. 点击 **`获取模型`** 自动拉取可用模型列表，点选你常用的模型（推荐 **`DeepSeek Flash`**），或手动输入模型名称。
 5. 确认 **`翻译方向`**（默认为 **`自动 中↔英`**）和 **`触发快捷键`**（默认为 **`单按 Ctrl`**）。
 6. 点击左下角 **`测试连接`** 验证通畅后，点击 **`保存`**。
-7. 回到任意 PDF 页面，将鼠标悬停在中文或英文段落上，**轻按一下 `Ctrl`** 即可体验实时流式翻译！
+7. 回到任意 PDF 页面，将鼠标悬停在中文或英文段落上，**无需划词与复制，轻按一下 `Ctrl`** 即可体验实时流式双向学术翻译！
 
 ---
 
@@ -135,7 +146,7 @@ powershell -ExecutionPolicy Bypass -File .\register_open_with.ps1
 
 ```powershell
 # 1. 克隆仓库
-git clone https://github.com/<你的用户名>/PeekView.git
+git clone https://github.com/mujiezhang/PeekView.git
 cd PeekView
 
 # 2. 运行全部单元测试（含真实中英文 PDF 划词与双向翻译检测测试）
@@ -213,5 +224,7 @@ PeekView 是一款完全本地运行的桌面软件，**不含任何遥测、统
 
 ## 开源协议与致谢
 
-- 本项目源码采用 **[MIT License](LICENSE)** 开源。
-- PDF 渲染引擎基于 **[PDFium](https://pdfium.googlesource.com/pdfium/)**（使用 [bblanchon/pdfium-binaries](https://github.com/bblanchon/pdfium-binaries) 预编译库），详细第三方许可请参见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+- **开源协议**：本项目源码采用 **[MIT License](LICENSE)** 开源。
+- **开源项目参考**：本项目在启动速度优化、快速文件切换、以鼠标为中心的缩放交互以及极简窗口布局等方面，参考了 **[ImageGlass](https://github.com/d2phap/ImageGlass)**、**[Winc](https://github.com/DEEIX-AI/Winc)** 等优秀开源软件及成熟社区实践，特此致谢。
+- **AI 协作开发**：本项目基于 **Gemini 4 Neon** 完成。
+- **底层引擎与依赖**：PDF 渲染引擎基于 **[PDFium](https://pdfium.googlesource.com/pdfium/)**（使用 [bblanchon/pdfium-binaries](https://github.com/bblanchon/pdfium-binaries) 预编译库），完整第三方开源组件许可请参见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
