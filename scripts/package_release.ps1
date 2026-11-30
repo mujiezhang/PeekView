@@ -1,7 +1,7 @@
 ﻿# Package a portable, ready-to-run Windows x64 ZIP archive for GitHub Releases.
 
 param(
-    [string]$Version = "v0.1.0",
+    [string]$Version = "v0.2.0",
     [switch]$SkipBuild
 )
 

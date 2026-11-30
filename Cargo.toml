@@ -1,11 +1,11 @@
 [package]
 name = "peekview"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 readme = "README.md"
-description = "Fast native Windows 10/11 viewer for PDFs (with built-in bidirectional AI translation), images/SVG, Markdown, TXT, and large TSV/CSV files"
-keywords = ["windows", "viewer", "pdf", "svg", "translator"]
+description = "Fast native Windows 10/11 viewer for PDFs (with built-in bidirectional AI translation), Office (PPTX/DOCX/XLSX), images/SVG, Markdown, TXT, and large TSV/CSV files"
+keywords = ["windows", "viewer", "pdf", "office", "translator"]
 categories = ["gui", "multimedia::images", "visualization"]
 
 [dependencies]
