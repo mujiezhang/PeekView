@@ -27,7 +27,23 @@ const TILE_SIZE: u32 = 2048;
 const SINGLE_TEX_LIMIT: u32 = 4096;
 const MAX_CACHE_BYTES: usize = 192 * 1024 * 1024; // 192 MiB LRU decoded-image cache
 const SVG_BASE_MAX_SIDE: u32 = 2048;
-const SVG_PATCH_MAX_SIDE: u32 = 3072;
+const SVG_PATCH_MAX_SIDE: u32 = 3200;
+const MAX_RASTER_ZOOM: f32 = 100.0;
+const MAX_SVG_ZOOM: f32 = 500.0;
+
+#[inline]
+fn crisp_mipmap_tex_options() -> TextureOptions {
+    TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear))
+}
+
+#[inline]
+fn snap_rect_to_pixels(r: Rect, ppp: f32) -> Rect {
+    let p = ppp.max(0.5);
+    Rect::from_min_max(
+        Pos2::new((r.min.x * p).round() / p, (r.min.y * p).round() / p),
+        Pos2::new((r.max.x * p).round() / p, (r.max.y * p).round() / p),
+    )
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FitMode {
@@ -115,8 +131,9 @@ enum DecodeJob {
         gen_id: u64,
         patch_id: u64,
         tree: Arc<resvg::usvg::Tree>,
-        /// Visible crop rectangle in SVG coordinate space `(x, y, w, h)`.
-        svg_crop: [f32; 4],
+        /// Visible crop rectangle in normalized rotated-display `[0..1]` space: `[u0, v0, u1, v1]`.
+        norm_crop: [f32; 4],
+        rotation_quarters: u8,
         pixel_w: u32,
         pixel_h: u32,
     },
@@ -137,7 +154,8 @@ enum DecodeEvent {
     SvgPatchReady {
         gen_id: u64,
         patch_id: u64,
-        svg_crop: [f32; 4],
+        norm_crop: [f32; 4],
+        rotation_quarters: u8,
         pixel_w: u32,
         pixel_h: u32,
         rgba: Vec<u8>,
@@ -154,9 +172,20 @@ struct ImageTile {
 }
 
 struct ActiveSvgPatch {
-    svg_crop: [f32; 4],
+    /// Normalized `[u0, v0, u1, v1]` inside the rotated display `img_rect`.
+    norm_crop: [f32; 4],
+    rotation_quarters: u8,
     pixel_w: u32,
+    pixel_h: u32,
     tex: TextureHandle,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RequestedSvgPatch {
+    norm_crop: [f32; 4],
+    rotation_quarters: u8,
+    pixel_w: u32,
+    pixel_h: u32,
 }
 
 /// Shared lazy-initialized system font database for SVG text rendering (never loaded unless an SVG is opened).
@@ -165,6 +194,11 @@ fn svg_fontdb() -> &'static Arc<resvg::usvg::fontdb::Database> {
     DB.get_or_init(|| {
         let mut db = resvg::usvg::fontdb::Database::new();
         db.load_system_fonts();
+        // Configure clean generic font families so scientific SVGs (R ggplot2 / Matplotlib / Illustrator)
+        // using `sans-serif` / `monospace` match standard publication metrics instead of serif fallback.
+        db.set_sans_serif_family("Arial");
+        db.set_serif_family("Times New Roman");
+        db.set_monospace_family("Consolas");
         Arc::new(db)
     })
 }
@@ -181,10 +215,10 @@ pub fn decode_static_rgba_for_embed(path: &Path, max_svg_side: u32) -> Result<(u
         let sz = tree.size();
         let sw = sz.width().max(1.0);
         let sh = sz.height().max(1.0);
-        let scale = (max_svg_side as f32 / sw.max(sh)).min(2.0).max(0.1);
+        let scale = (max_svg_side as f32 / sw.max(sh)).clamp(0.1, 8.0);
         let pw = ((sw * scale).round() as u32).clamp(1, max_svg_side);
         let ph = ((sh * scale).round() as u32).clamp(1, max_svg_side);
-        let rgba = render_svg_region(&tree, [0.0, 0.0, sw, sh], pw, ph)?;
+        let rgba = render_svg_norm_crop(&tree, [0.0, 0.0, 1.0, 1.0], 0, pw, ph)?;
         return Ok((pw, ph, rgba));
     }
 
@@ -206,9 +240,13 @@ pub fn decode_static_rgba_for_embed(path: &Path, max_svg_side: u32) -> Result<(u
     }
 }
 
-fn render_svg_region(
+/// Rasterize an arbitrary normalized sub-rectangle `norm_crop = [u0, v0, u1, v1]` of an SVG
+/// directly from its vector tree at any rotation (`0/90/180/270°` CW) into exact screen-aligned
+/// physical pixels (`pixel_w × pixel_h`). Stays 100% vector-crisp up to 50,000%+ zoom.
+fn render_svg_norm_crop(
     tree: &resvg::usvg::Tree,
-    svg_crop: [f32; 4],
+    norm_crop: [f32; 4],
+    rotation_quarters: u8,
     pixel_w: u32,
     pixel_h: u32,
 ) -> Result<Vec<u8>, String> {
@@ -217,10 +255,57 @@ fn render_svg_region(
     let mut pixmap = resvg::tiny_skia::Pixmap::new(pw, ph)
         .ok_or_else(|| "创建 SVG 光栅画布失败".to_string())?;
 
-    let [cx, cy, cw, ch] = svg_crop;
-    let sx = pw as f32 / cw.max(1e-4);
-    let sy = ph as f32 / ch.max(1e-4);
-    let transform = resvg::tiny_skia::Transform::from_translate(-cx, -cy).post_scale(sx, sy);
+    let sz = tree.size();
+    let sw = sz.width().max(1e-3);
+    let sh = sz.height().max(1e-3);
+
+    let u0 = norm_crop[0].clamp(0.0, 0.999_999);
+    let v0 = norm_crop[1].clamp(0.0, 0.999_999);
+    let u1 = norm_crop[2].clamp(u0 + 1e-6, 1.0);
+    let v1 = norm_crop[3].clamp(v0 + 1e-6, 1.0);
+    let du = (u1 - u0).max(1e-6);
+    let dv = (v1 - v0).max(1e-6);
+
+    let full_rw = pw as f32 / du;
+    let full_rh = ph as f32 / dv;
+    let ox = -u0 * full_rw;
+    let oy = -v0 * full_rh;
+
+    let transform = match rotation_quarters % 4 {
+        0 => resvg::tiny_skia::Transform::from_row(
+            full_rw / sw,
+            0.0,
+            0.0,
+            full_rh / sh,
+            ox,
+            oy,
+        ),
+        1 => resvg::tiny_skia::Transform::from_row(
+            0.0,
+            full_rh / sw,
+            -full_rw / sh,
+            0.0,
+            full_rw + ox,
+            oy,
+        ),
+        2 => resvg::tiny_skia::Transform::from_row(
+            -full_rw / sw,
+            0.0,
+            0.0,
+            -full_rh / sh,
+            full_rw + ox,
+            full_rh + oy,
+        ),
+        _ => resvg::tiny_skia::Transform::from_row(
+            0.0,
+            -full_rh / sw,
+            full_rw / sh,
+            0.0,
+            ox,
+            full_rh + oy,
+        ),
+    };
+
     resvg::render(tree, transform, &mut pixmap.as_mut());
 
     // Convert premultiplied RGBA from tiny-skia to straight RGBA for egui.
@@ -234,6 +319,39 @@ fn render_svg_region(
         }
     }
     Ok(out)
+}
+
+/// Evaluate whether an existing cached SVG viewport patch still covers `vis_norm` at matching
+/// rotation and effective pixel density (physical pixels per normalized image width/height).
+/// Returns `(covers_visible_rect, needs_rerender)`.
+fn evaluate_svg_patch_state(
+    patch: Option<([f32; 4], u32, u32, u8)>,
+    vis_norm: [f32; 4],
+    rotation_quarters: u8,
+    target_density_x: f32,
+    target_density_y: f32,
+) -> (bool, bool) {
+    let Some(([pu0, pv0, pu1, pv1], pw, ph, prot)) = patch else {
+        return (false, true);
+    };
+    if prot != rotation_quarters {
+        return (false, true);
+    }
+    let vis_du = (vis_norm[2] - vis_norm[0]).max(1e-6);
+    let vis_dv = (vis_norm[3] - vis_norm[1]).max(1e-6);
+    let eps_u = vis_du * 0.002;
+    let eps_v = vis_dv * 0.002;
+    let covers = pu0 <= vis_norm[0] + eps_u
+        && pv0 <= vis_norm[1] + eps_v
+        && pu1 >= vis_norm[2] - eps_u
+        && pv1 >= vis_norm[3] - eps_v;
+
+    let cached_dx = pw as f32 / (pu1 - pu0).max(1e-6);
+    let cached_dy = ph as f32 / (pv1 - pv0).max(1e-6);
+    let rx = (target_density_x / cached_dx.max(1e-3)).max(cached_dx / target_density_x.max(1e-3));
+    let ry = (target_density_y / cached_dy.max(1e-3)).max(cached_dy / target_density_y.max(1e-3));
+    let needs_rerender = !covers || rx > 1.04 || ry > 1.04;
+    (covers, needs_rerender)
 }
 
 fn decode_image_file(path: &Path, cancel_check: Option<(&AtomicU64, u64)>) -> Result<DecodedImage, String> {
@@ -266,11 +384,11 @@ fn decode_image_file(path: &Path, cancel_check: Option<(&AtomicU64, u64)>) -> Re
         let sz = tree.size();
         let sw = sz.width().max(1.0);
         let sh = sz.height().max(1.0);
-        // Rasterize crisp initial base bitmap up to SVG_BASE_MAX_SIDE.
-        let scale = (SVG_BASE_MAX_SIDE as f32 / sw.max(sh)).clamp(0.05, 4.0);
+        // Rasterize crisp initial base bitmap up to SVG_BASE_MAX_SIDE (supports even tiny icons).
+        let scale = (SVG_BASE_MAX_SIDE as f32 / sw.max(sh)).clamp(0.05, 32.0);
         let bw = ((sw * scale).round() as u32).clamp(1, SVG_BASE_MAX_SIDE);
         let bh = ((sh * scale).round() as u32).clamp(1, SVG_BASE_MAX_SIDE);
-        let base_rgba = render_svg_region(&tree, [0.0, 0.0, sw, sh], bw, bh)?;
+        let base_rgba = render_svg_norm_crop(&tree, [0.0, 0.0, 1.0, 1.0], 0, bw, bh)?;
         return Ok(DecodedImage {
             path: path.to_path_buf(),
             file_size,
@@ -522,6 +640,7 @@ fn decode_gif_animated(
 /// Handle returned when preloading an image before the window opens.
 pub struct ImagePreload {
     active_gen: Arc<AtomicU64>,
+    active_svg_patch_id: Arc<AtomicU64>,
     job_tx: Sender<DecodeJob>,
     evt_rx: Receiver<DecodeEvent>,
     ctx_slot: Arc<parking_lot::Mutex<Option<Context>>>,
@@ -533,6 +652,7 @@ pub struct ImagePreload {
 impl ImagePreload {
     pub fn start(path: PathBuf) -> Self {
         let active_gen = Arc::new(AtomicU64::new(1));
+        let active_svg_patch_id = Arc::new(AtomicU64::new(0));
         let (job_tx, job_rx) = unbounded::<DecodeJob>();
         let (evt_tx, evt_rx) = unbounded::<DecodeEvent>();
         let ctx_slot: Arc<parking_lot::Mutex<Option<Context>>> =
@@ -540,6 +660,7 @@ impl ImagePreload {
 
         spawn_image_workers(
             Arc::clone(&active_gen),
+            Arc::clone(&active_svg_patch_id),
             job_rx,
             evt_tx,
             Arc::clone(&ctx_slot),
@@ -554,6 +675,7 @@ impl ImagePreload {
 
         Self {
             active_gen,
+            active_svg_patch_id,
             job_tx,
             evt_rx,
             ctx_slot,
@@ -566,6 +688,7 @@ impl ImagePreload {
 
 fn spawn_image_workers(
     active_gen: Arc<AtomicU64>,
+    active_svg_patch_id: Arc<AtomicU64>,
     job_rx: Receiver<DecodeJob>,
     evt_tx: Sender<DecodeEvent>,
     ctx_slot: Arc<parking_lot::Mutex<Option<Context>>>,
@@ -575,6 +698,7 @@ fn spawn_image_workers(
         let rx = job_rx.clone();
         let tx = evt_tx.clone();
         let gen_atom = Arc::clone(&active_gen);
+        let patch_atom = Arc::clone(&active_svg_patch_id);
         let ctx_w = Arc::clone(&ctx_slot);
         std::thread::Builder::new()
             .name(format!("peekview-img-{}", worker_idx))
@@ -623,19 +747,31 @@ fn spawn_image_workers(
                             gen_id,
                             patch_id,
                             tree,
-                            svg_crop,
+                            norm_crop,
+                            rotation_quarters,
                             pixel_w,
                             pixel_h,
                         } => {
-                            if gen_atom.load(Ordering::Acquire) != gen_id {
+                            if gen_atom.load(Ordering::Acquire) != gen_id
+                                || patch_atom.load(Ordering::Acquire) != patch_id
+                            {
                                 continue;
                             }
-                            if let Ok(rgba) = render_svg_region(&tree, svg_crop, pixel_w, pixel_h) {
-                                if gen_atom.load(Ordering::Acquire) == gen_id {
+                            if let Ok(rgba) = render_svg_norm_crop(
+                                &tree,
+                                norm_crop,
+                                rotation_quarters,
+                                pixel_w,
+                                pixel_h,
+                            ) {
+                                if gen_atom.load(Ordering::Acquire) == gen_id
+                                    && patch_atom.load(Ordering::Acquire) == patch_id
+                                {
                                     let _ = tx.send(DecodeEvent::SvgPatchReady {
                                         gen_id,
                                         patch_id,
-                                        svg_crop,
+                                        norm_crop,
+                                        rotation_quarters,
                                         pixel_w,
                                         pixel_h,
                                         rgba,
@@ -653,6 +789,7 @@ fn spawn_image_workers(
 
 pub struct ImageViewer {
     active_gen: Arc<AtomicU64>,
+    active_svg_patch_id: Arc<AtomicU64>,
     current_gen: u64,
     job_tx: Sender<DecodeJob>,
     evt_rx: Receiver<DecodeEvent>,
@@ -672,9 +809,11 @@ pub struct ImageViewer {
 
     // Crisp zoomed SVG viewport patch state
     svg_patch: Option<ActiveSvgPatch>,
+    svg_requested: Option<RequestedSvgPatch>,
     svg_patch_seq: u64,
     svg_pending_patch_id: u64,
     svg_last_zoom_change: Instant,
+    svg_last_dispatch: Instant,
     svg_needs_refresh: bool,
 
     // LRU cache of recently decoded / prefetched sibling images
@@ -709,11 +848,13 @@ impl Drop for ImageViewer {
 impl ImageViewer {
     pub fn new(ctx: Context) -> Self {
         let active_gen = Arc::new(AtomicU64::new(0));
+        let active_svg_patch_id = Arc::new(AtomicU64::new(0));
         let (job_tx, job_rx) = unbounded();
         let (evt_tx, evt_rx) = unbounded();
         let ctx_slot = Arc::new(parking_lot::Mutex::new(Some(ctx)));
         spawn_image_workers(
             Arc::clone(&active_gen),
+            Arc::clone(&active_svg_patch_id),
             job_rx,
             evt_tx,
             Arc::clone(&ctx_slot),
@@ -721,6 +862,7 @@ impl ImageViewer {
 
         Self {
             active_gen,
+            active_svg_patch_id,
             current_gen: 0,
             job_tx,
             evt_rx,
@@ -735,9 +877,11 @@ impl ImageViewer {
             gif_last_advance: Instant::now(),
             gif_paused: false,
             svg_patch: None,
+            svg_requested: None,
             svg_patch_seq: 0,
             svg_pending_patch_id: 0,
             svg_last_zoom_change: Instant::now(),
+            svg_last_dispatch: Instant::now() - Duration::from_secs(1),
             svg_needs_refresh: false,
             cache: HashMap::new(),
             cache_order: VecDeque::new(),
@@ -762,6 +906,7 @@ impl ImageViewer {
         *preload.ctx_slot.lock() = Some(ctx);
         Self {
             active_gen: preload.active_gen,
+            active_svg_patch_id: preload.active_svg_patch_id,
             current_gen: 1,
             job_tx: preload.job_tx,
             evt_rx: preload.evt_rx,
@@ -776,9 +921,11 @@ impl ImageViewer {
             gif_last_advance: Instant::now(),
             gif_paused: false,
             svg_patch: None,
+            svg_requested: None,
             svg_patch_seq: 0,
             svg_pending_patch_id: 0,
             svg_last_zoom_change: Instant::now(),
+            svg_last_dispatch: Instant::now() - Duration::from_secs(1),
             svg_needs_refresh: false,
             cache: HashMap::new(),
             cache_order: VecDeque::new(),
@@ -849,6 +996,7 @@ impl ImageViewer {
             self.pan = Vec2::ZERO;
             self.zoom_anchor_screen = None;
             self.svg_patch = None;
+            self.svg_requested = None;
             self.svg_needs_refresh = false;
             self.has_rendered_content = false;
 
@@ -918,6 +1066,7 @@ impl ImageViewer {
         self.tiles.clear();
         self.gif_textures.clear();
         self.svg_patch = None;
+        self.svg_requested = None;
         self.gif_frame_idx = 0;
         self.gif_last_advance = Instant::now();
         self.gif_paused = false;
@@ -933,7 +1082,7 @@ impl ImageViewer {
                         [f0.width as usize, f0.height as usize],
                         &f0.rgba,
                     );
-                    let tex = ctx.load_texture("peekview_gif_0", ci, TextureOptions::LINEAR);
+                    let tex = ctx.load_texture("peekview_gif_0", ci, crisp_mipmap_tex_options());
                     self.gif_textures.push(tex);
                 }
             }
@@ -947,7 +1096,7 @@ impl ImageViewer {
                     [*base_w as usize, *base_h as usize],
                     base_rgba,
                 );
-                let tex = ctx.load_texture("peekview_svg_base", ci, TextureOptions::LINEAR);
+                let tex = ctx.load_texture("peekview_svg_base", ci, crisp_mipmap_tex_options());
                 self.tiles.push(ImageTile {
                     x: 0,
                     y: 0,
@@ -977,7 +1126,7 @@ impl ImageViewer {
     fn upload_raster_tiles(&mut self, ctx: &Context, width: u32, height: u32, rgba: &[u8]) {
         if width <= SINGLE_TEX_LIMIT && height <= SINGLE_TEX_LIMIT {
             let ci = ColorImage::from_rgba_unmultiplied([width as usize, height as usize], rgba);
-            let tex = ctx.load_texture("peekview_img_single", ci, TextureOptions::LINEAR);
+            let tex = ctx.load_texture("peekview_img_single", ci, crisp_mipmap_tex_options());
             self.tiles.push(ImageTile {
                 x: 0,
                 y: 0,
@@ -1009,7 +1158,7 @@ impl ImageViewer {
                 let tex = ctx.load_texture(
                     format!("peekview_tile_{}", tile_idx),
                     ci,
-                    TextureOptions::LINEAR,
+                    crisp_mipmap_tex_options(),
                 );
                 self.tiles.push(ImageTile {
                     x,
@@ -1029,6 +1178,8 @@ impl ImageViewer {
         self.fit_mode = FitMode::FitWindow;
         self.pan = Vec2::ZERO;
         self.zoom_anchor_screen = None;
+        self.svg_patch = None;
+        self.svg_requested = None;
         if self.last_viewport_rect.width() > 10.0 {
             self.apply_fit(self.last_viewport_rect, ctx.pixels_per_point());
         }
@@ -1045,6 +1196,8 @@ impl ImageViewer {
         self.target_zoom = z;
         self.pan = Vec2::ZERO;
         self.zoom_anchor_screen = None;
+        self.svg_patch = None;
+        self.svg_requested = None;
         self.mark_svg_dirty();
         ctx.request_repaint();
     }
@@ -1057,9 +1210,21 @@ impl ImageViewer {
         }
     }
 
+    fn is_svg_active(&self) -> bool {
+        matches!(
+            self.current_image.as_ref().map(|i| &i.payload),
+            Some(DecodedPayload::Svg { .. })
+        )
+    }
+
     pub fn zoom_by(&mut self, factor: f32, anchor: Option<Pos2>, ctx: &Context) {
         self.fit_mode = FitMode::Custom;
-        self.target_zoom = (self.target_zoom * factor).clamp(0.02, 40.0);
+        let max_z = if self.is_svg_active() {
+            MAX_SVG_ZOOM
+        } else {
+            MAX_RASTER_ZOOM
+        };
+        self.target_zoom = (self.target_zoom * factor).clamp(0.02, max_z);
         self.zoom_anchor_screen = anchor;
         self.mark_svg_dirty();
         ctx.request_repaint();
@@ -1067,23 +1232,33 @@ impl ImageViewer {
 
     pub fn rotate_cw(&mut self, ctx: &Context) {
         self.rotation_quarters = (self.rotation_quarters + 1) % 4;
+        self.svg_patch = None;
+        self.svg_requested = None;
         if self.fit_mode == FitMode::FitWindow && self.last_viewport_rect.width() > 10.0 {
             self.apply_fit(self.last_viewport_rect, ctx.pixels_per_point());
         }
+        self.mark_svg_dirty();
         ctx.request_repaint();
     }
 
     pub fn rotate_ccw(&mut self, ctx: &Context) {
         self.rotation_quarters = (self.rotation_quarters + 3) % 4;
+        self.svg_patch = None;
+        self.svg_requested = None;
         if self.fit_mode == FitMode::FitWindow && self.last_viewport_rect.width() > 10.0 {
             self.apply_fit(self.last_viewport_rect, ctx.pixels_per_point());
         }
+        self.mark_svg_dirty();
         ctx.request_repaint();
     }
 
     fn mark_svg_dirty(&mut self) {
         self.svg_needs_refresh = true;
         self.svg_last_zoom_change = Instant::now();
+    }
+
+    fn is_zoom_animating(&self) -> bool {
+        (self.target_zoom - self.zoom).abs() > 1e-4 * self.zoom.max(0.1)
     }
 
     fn rotated_dimensions(&self) -> (f32, f32) {
@@ -1110,6 +1285,7 @@ impl ImageViewer {
         self.zoom = fit;
         self.target_zoom = fit;
         self.pan = Vec2::ZERO;
+        self.mark_svg_dirty();
     }
 
     /// Percentage relative to physical pixels (100% = 1 image pixel per physical screen pixel).
@@ -1217,29 +1393,40 @@ impl ImageViewer {
                 DecodeEvent::SvgPatchReady {
                     gen_id,
                     patch_id,
-                    svg_crop,
+                    norm_crop,
+                    rotation_quarters,
                     pixel_w,
                     pixel_h,
                     rgba,
                 } => {
                     if gen_id == self.current_gen && patch_id >= self.svg_pending_patch_id {
-                        let ci = ColorImage::from_rgba_unmultiplied(
-                            [pixel_w as usize, pixel_h as usize],
-                            &rgba,
-                        );
-                        let tex = ctx.load_texture("peekview_svg_patch", ci, TextureOptions::LINEAR);
-                        self.svg_patch = Some(ActiveSvgPatch {
-                            svg_crop,
-                            pixel_w,
-                            tex,
-                        });
+                        self.svg_requested = None;
+                        if rotation_quarters == self.rotation_quarters {
+                            let ci = ColorImage::from_rgba_unmultiplied(
+                                [pixel_w as usize, pixel_h as usize],
+                                &rgba,
+                            );
+                            let tex = ctx.load_texture(
+                                "peekview_svg_patch",
+                                ci,
+                                TextureOptions::LINEAR,
+                            );
+                            self.svg_patch = Some(ActiveSvgPatch {
+                                norm_crop,
+                                rotation_quarters,
+                                pixel_w,
+                                pixel_h,
+                                tex,
+                            });
+                            ctx.request_repaint();
+                        }
                     }
                 }
             }
         }
 
         // Smooth exponential cursor-anchored zoom interpolation (120 FPS buttery feel).
-        if (self.target_zoom - self.zoom).abs() > 1e-4 * self.zoom.max(0.1) {
+        if self.is_zoom_animating() {
             let old_zoom = self.zoom;
             let alpha = 1.0 - (-28.0 * dt).exp();
             let new_zoom = old_zoom + (self.target_zoom - old_zoom) * alpha;
@@ -1255,6 +1442,9 @@ impl ImageViewer {
                 self.pan = anchor - center - img_pt * new_zoom;
             }
             self.zoom = new_zoom;
+            if !self.is_zoom_animating() {
+                self.svg_needs_refresh = true;
+            }
             animating = true;
             ctx.request_repaint();
         }
@@ -1282,7 +1472,7 @@ impl ImageViewer {
                             let tex = ctx.load_texture(
                                 format!("peekview_gif_{}", self.gif_frame_idx),
                                 ci,
-                                TextureOptions::LINEAR,
+                                crisp_mipmap_tex_options(),
                             );
                             self.gif_textures.push(tex);
                         }
@@ -1370,6 +1560,7 @@ impl ImageViewer {
             let delta = response.drag_delta();
             if delta != Vec2::ZERO {
                 self.fit_mode = FitMode::Custom;
+                self.zoom_anchor_screen = None;
                 self.pan += delta;
                 self.mark_svg_dirty();
                 animating = true;
@@ -1497,50 +1688,101 @@ impl ImageViewer {
             }
             DecodedPayload::Svg {
                 width,
-                height,
+                height: _,
                 tree,
                 base_w,
                 base_h,
                 ..
             } => {
-                // Draw subtle white paper backing when checkerboard is off if SVG has dark lines on dark theme?
-                // Keep transparent by default (or subtle card border), user can toggle checkerboard (`C`).
-                if let Some(base_tile) = self.tiles.first() {
-                    if self.rotation_quarters == 0 {
-                        painter.image(
-                            base_tile.tex.id(),
-                            img_rect,
-                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                            Color32::WHITE,
-                        );
-                    } else {
-                        paint_rotated_tile(
-                            &painter,
-                            base_tile,
-                            *base_w as f32,
-                            *base_h as f32,
-                            center,
-                            self.zoom * (*width / (*base_w as f32)),
-                            self.rotation_quarters,
-                        );
+                let ppp = ctx.pixels_per_point();
+                let vis = img_rect.intersect(rect);
+                let has_vis = vis.width() > 2.0
+                    && vis.height() > 2.0
+                    && img_rect.width() > 1.0
+                    && img_rect.height() > 1.0;
+
+                let (vis_norm, req_norm, target_pw, target_ph, target_dx, target_dy) = if has_vis {
+                    let vu0 = ((vis.min.x - img_rect.min.x) / img_rect.width()).clamp(0.0, 1.0);
+                    let vv0 = ((vis.min.y - img_rect.min.y) / img_rect.height()).clamp(0.0, 1.0);
+                    let vu1 = ((vis.max.x - img_rect.min.x) / img_rect.width()).clamp(vu0 + 1e-6, 1.0);
+                    let vv1 = ((vis.max.y - img_rect.min.y) / img_rect.height()).clamp(vv0 + 1e-6, 1.0);
+
+                    // Add 12% overscan margin around the visible crop so small pans stay instant 120 FPS.
+                    let pad_u = (vu1 - vu0) * 0.12;
+                    let pad_v = (vv1 - vv0) * 0.12;
+                    let ru0 = (vu0 - pad_u).max(0.0);
+                    let rv0 = (vv0 - pad_v).max(0.0);
+                    let ru1 = (vu1 + pad_u).min(1.0);
+                    let rv1 = (vv1 + pad_v).min(1.0);
+
+                    let mut pw_f = ((ru1 - ru0) * img_rect.width() * ppp).round().max(16.0);
+                    let mut ph_f = ((rv1 - rv0) * img_rect.height() * ppp).round().max(16.0);
+                    let max_side = pw_f.max(ph_f);
+                    if max_side > SVG_PATCH_MAX_SIDE as f32 {
+                        let s = SVG_PATCH_MAX_SIDE as f32 / max_side;
+                        pw_f *= s;
+                        ph_f *= s;
+                    }
+                    let pw = (pw_f.round() as u32).clamp(16, SVG_PATCH_MAX_SIDE);
+                    let ph = (ph_f.round() as u32).clamp(16, SVG_PATCH_MAX_SIDE);
+                    let tdx = pw as f32 / (ru1 - ru0).max(1e-6);
+                    let tdy = ph as f32 / (rv1 - rv0).max(1e-6);
+                    ([vu0, vv0, vu1, vv1], [ru0, rv0, ru1, rv1], pw, ph, tdx, tdy)
+                } else {
+                    ([0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 1.0, 1.0], 16, 16, 16.0, 16.0)
+                };
+
+                let patch_meta = self.svg_patch.as_ref().map(|p| {
+                    (p.norm_crop, p.pixel_w, p.pixel_h, p.rotation_quarters)
+                });
+                let (patch_covers_vis, patch_stale) = if has_vis {
+                    evaluate_svg_patch_state(
+                        patch_meta,
+                        vis_norm,
+                        self.rotation_quarters,
+                        target_dx,
+                        target_dy,
+                    )
+                } else {
+                    (false, false)
+                };
+
+                // Only paint fallback `base_tile` when the crisp vector patch does NOT fully cover `vis`!
+                // Skipping `base_tile` when covered completely eliminates double-alpha halo blur on
+                // transparent scientific SVGs (R ggplot2 / Matplotlib / Illustrator exports).
+                if !patch_covers_vis {
+                    if let Some(base_tile) = self.tiles.first() {
+                        if self.rotation_quarters == 0 {
+                            painter.image(
+                                base_tile.tex.id(),
+                                snap_rect_to_pixels(img_rect, ppp),
+                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                Color32::WHITE,
+                            );
+                        } else {
+                            paint_rotated_tile(
+                                &painter,
+                                base_tile,
+                                *base_w as f32,
+                                *base_h as f32,
+                                center,
+                                self.zoom * (*width / (*base_w as f32)),
+                                self.rotation_quarters,
+                            );
+                        }
                     }
                 }
 
-                // Overlay crisp viewport-cropped vector re-render when unrotated and zoomed past base resolution!
-                if self.rotation_quarters == 0 {
-                    let ppp = ctx.pixels_per_point();
-                    let desired_full_w = img_rect.width() * ppp;
-                    let desired_full_h = img_rect.height() * ppp;
-                    let needs_hi_res =
-                        desired_full_w > (*base_w as f32) * 1.15 || desired_full_h > (*base_h as f32) * 1.15;
-
-                    if let Some(patch) = &self.svg_patch {
-                        let [cx, cy, cw, ch] = patch.svg_crop;
-                        let px0 = img_rect.min.x + (cx / *width) * img_rect.width();
-                        let py0 = img_rect.min.y + (cy / *height) * img_rect.height();
-                        let px1 = img_rect.min.x + ((cx + cw) / *width) * img_rect.width();
-                        let py1 = img_rect.min.y + ((cy + ch) / *height) * img_rect.height();
-                        let patch_rect = Rect::from_min_max(Pos2::new(px0, py0), Pos2::new(px1, py1));
+                // Paint the crisp screen-aligned vector patch (supports ALL 4 rotations 0°/90°/180°/270°!).
+                if let Some(patch) = &self.svg_patch {
+                    if patch.rotation_quarters == self.rotation_quarters {
+                        let [pu0, pv0, pu1, pv1] = patch.norm_crop;
+                        let px0 = img_rect.min.x + pu0 * img_rect.width();
+                        let py0 = img_rect.min.y + pv0 * img_rect.height();
+                        let px1 = img_rect.min.x + pu1 * img_rect.width();
+                        let py1 = img_rect.min.y + pv1 * img_rect.height();
+                        let patch_rect =
+                            snap_rect_to_pixels(Rect::from_min_max(Pos2::new(px0, py0), Pos2::new(px1, py1)), ppp);
                         painter.image(
                             patch.tex.id(),
                             patch_rect,
@@ -1548,49 +1790,63 @@ impl ImageViewer {
                             Color32::WHITE,
                         );
                     }
+                }
 
-                    if needs_hi_res {
-                        let vis = img_rect.intersect(rect);
-                        if vis.width() > 2.0 && vis.height() > 2.0 {
-                            let crop_x = ((vis.min.x - img_rect.min.x) / img_rect.width()).clamp(0.0, 1.0) * *width;
-                            let crop_y = ((vis.min.y - img_rect.min.y) / img_rect.height()).clamp(0.0, 1.0) * *height;
-                            let crop_w = ((vis.width() / img_rect.width()).clamp(1e-4, 1.0)) * *width;
-                            let crop_h = ((vis.height() / img_rect.height()).clamp(1e-4, 1.0)) * *height;
-                            let target_pw = ((vis.width() * ppp).round() as u32).clamp(16, SVG_PATCH_MAX_SIDE);
-                            let target_ph = ((vis.height() * ppp).round() as u32).clamp(16, SVG_PATCH_MAX_SIDE);
-
-                            let patch_stale = match &self.svg_patch {
-                                None => true,
-                                Some(p) => {
-                                    let [px, py, pw, ph] = p.svg_crop;
-                                    let covers = crop_x >= px - crop_w * 0.02
-                                        && crop_y >= py - crop_h * 0.02
-                                        && (crop_x + crop_w) <= (px + pw) + crop_w * 0.02
-                                        && (crop_y + crop_h) <= (py + ph) + crop_h * 0.02;
-                                    let res_ratio = (target_pw as f32 / p.pixel_w.max(1) as f32)
-                                        .max(p.pixel_w as f32 / target_pw.max(1) as f32);
-                                    !covers || res_ratio > 1.25
-                                }
-                            };
-
-                            if (self.svg_needs_refresh || patch_stale)
-                                && self.svg_last_zoom_change.elapsed() >= Duration::from_millis(55)
-                            {
+                // Always keep an exact 1:1 physical-pixel vector patch synced to the viewport
+                // across ALL zoom levels (FitWindow through 50,000%) and ALL 4 rotations.
+                if has_vis {
+                    let base_matches_exact = self.rotation_quarters == 0 && {
+                        let rx = (target_dx / (*base_w as f32).max(1.0))
+                            .max((*base_w as f32) / target_dx.max(1.0));
+                        let ry = (target_dy / (*base_h as f32).max(1.0))
+                            .max((*base_h as f32) / target_dy.max(1.0));
+                        rx <= 1.03 && ry <= 1.03
+                    };
+                    let want_patch = !base_matches_exact && (patch_stale || self.svg_needs_refresh);
+                    if want_patch {
+                        let req_meta = self.svg_requested.map(|r| {
+                            (r.norm_crop, r.pixel_w, r.pixel_h, r.rotation_quarters)
+                        });
+                        let (_, req_stale) = evaluate_svg_patch_state(
+                            req_meta,
+                            vis_norm,
+                            self.rotation_quarters,
+                            target_dx,
+                            target_dy,
+                        );
+                        if req_stale {
+                            let settled = !self.is_zoom_animating()
+                                && self.svg_last_zoom_change.elapsed() >= Duration::from_millis(35);
+                            let periodic_during_gesture =
+                                self.svg_last_dispatch.elapsed() >= Duration::from_millis(120);
+                            if settled || periodic_during_gesture {
                                 self.svg_needs_refresh = false;
+                                self.svg_last_dispatch = Instant::now();
                                 self.svg_patch_seq = self.svg_patch_seq.wrapping_add(1);
-                                self.svg_pending_patch_id = self.svg_patch_seq;
-                                let _ = self.job_tx.send(DecodeJob::RenderSvgPatch {
-                                    gen_id: self.current_gen,
-                                    patch_id: self.svg_patch_seq,
-                                    tree: Arc::clone(tree),
-                                    svg_crop: [crop_x, crop_y, crop_w, crop_h],
+                                let pid = self.svg_patch_seq;
+                                self.svg_pending_patch_id = pid;
+                                self.active_svg_patch_id.store(pid, Ordering::Release);
+                                self.svg_requested = Some(RequestedSvgPatch {
+                                    norm_crop: req_norm,
+                                    rotation_quarters: self.rotation_quarters,
                                     pixel_w: target_pw,
                                     pixel_h: target_ph,
                                 });
-                            } else if self.svg_needs_refresh || patch_stale {
-                                ctx.request_repaint_after(Duration::from_millis(60));
+                                let _ = self.job_tx.send(DecodeJob::RenderSvgPatch {
+                                    gen_id: self.current_gen,
+                                    patch_id: pid,
+                                    tree: Arc::clone(tree),
+                                    norm_crop: req_norm,
+                                    rotation_quarters: self.rotation_quarters,
+                                    pixel_w: target_pw,
+                                    pixel_h: target_ph,
+                                });
+                            } else {
+                                ctx.request_repaint_after(Duration::from_millis(40));
                             }
                         }
+                    } else if self.svg_needs_refresh {
+                        self.svg_needs_refresh = false;
                     }
                 }
             }
@@ -1751,4 +2007,73 @@ fn paint_rotated_tile(
     }
     mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
     painter.add(egui::Shape::mesh(mesh));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn svg_patch_density_invalidates_when_zooming_in_at_same_viewport_size() {
+        // Simulates viewport 1500x1000 px at 300% zoom (covering [0.2..0.6, 0.2..0.6] of SVG)
+        // followed by zooming in 5x to 1500% zoom (viewport STILL 1500x1000 px, covering [0.36..0.44]).
+        let old_patch = ([0.2_f32, 0.2, 0.6, 0.6], 1500u32, 1000u32, 0u8);
+        let new_vis = [0.36_f32, 0.36, 0.44, 0.44];
+        let target_density_x = 1500.0 / (0.44 - 0.36); // 18750 px per SVG width
+        let target_density_y = 1000.0 / (0.44 - 0.36); // 12500 px per SVG height
+        let (covers, needs_rerender) =
+            evaluate_svg_patch_state(Some(old_patch), new_vis, 0, target_density_x, target_density_y);
+        assert!(covers, "Old patch geometrically encloses smaller zoomed crop");
+        assert!(
+            needs_rerender,
+            "Must trigger vector re-render when zooming in 5x at same viewport size!"
+        );
+
+        // Rotating must also invalidate immediately.
+        let (covers_rot, needs_rot) =
+            evaluate_svg_patch_state(Some(old_patch), [0.25, 0.25, 0.55, 0.55], 1, 3750.0, 2500.0);
+        assert!(!covers_rot);
+        assert!(needs_rot);
+    }
+
+    #[test]
+    fn svg_vector_crop_stays_crisp_at_extreme_zoom_and_all_rotations() {
+        let svg_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test_assets/chart.svg");
+        if !svg_path.exists() {
+            return;
+        }
+        let bytes = std::fs::read(&svg_path).unwrap();
+        let mut opt = resvg::usvg::Options::default();
+        opt.fontdb = Arc::clone(svg_fontdb());
+        let tree = resvg::usvg::Tree::from_data(&bytes, &opt).unwrap();
+
+        // Circle at (340, 240) r=14 in 800x500 -> normalized (0.425, 0.48), bright red #ef4444.
+        // Zoomed ~200x (20,000%): tiny 0.005 crop right around circle must show crisp red pixels across all 4 rotations!
+        for rot in 0..4u8 {
+            let (cu, cv) = match rot {
+                0 => (0.425_f32, 0.48_f32),
+                1 => (1.0 - 0.48_f32, 0.425_f32),
+                2 => (1.0 - 0.425_f32, 1.0 - 0.48_f32),
+                _ => (0.48_f32, 1.0 - 0.425_f32),
+            };
+            for span in [0.04_f32, 0.005_f32] {
+                let crop = [
+                    (cu - span * 0.5).clamp(0.0, 0.99),
+                    (cv - span * 0.5).clamp(0.0, 0.99),
+                    (cu + span * 0.5).clamp(0.01, 1.0),
+                    (cv + span * 0.5).clamp(0.01, 1.0),
+                ];
+                let rgba = render_svg_norm_crop(&tree, crop, rot, 256, 256)
+                    .expect("render extreme SVG crop");
+                let red_pixels = rgba
+                    .chunks_exact(4)
+                    .filter(|px| px[0] > 200 && px[1] < 120 && px[2] < 120 && px[3] > 200)
+                    .count();
+                assert!(
+                    red_pixels > 5000,
+                    "Expected crisp red circle pixels at rot={rot} span={span}, found {red_pixels}"
+                );
+            }
+        }
+    }
 }

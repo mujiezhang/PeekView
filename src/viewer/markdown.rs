@@ -283,7 +283,7 @@ impl MarkdownViewer {
         std::thread::Builder::new()
             .name("peekview-md-img".to_string())
             .spawn(move || {
-                match decode_static_rgba_for_embed(&img_path, 1920) {
+                match decode_static_rgba_for_embed(&img_path, 2400) {
                     Ok((w, h, rgba)) => {
                         let _ = tx.send(EmbedImgEvent::Loaded {
                             path: img_path,
@@ -315,7 +315,7 @@ impl MarkdownViewer {
                     let tex = ctx.load_texture(
                         format!("md_img_{}", path.display()),
                         ci,
-                        TextureOptions::LINEAR,
+                        TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
                     );
                     self.images.insert(
                         path,

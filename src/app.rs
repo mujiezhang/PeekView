@@ -963,6 +963,7 @@ impl PeekViewApp {
         let mut title_changed = false;
         let mut focus_page = false;
         let mut focus_row = false;
+        let mut close_translator = false;
 
         if let Some(tab) = self.focused_tab_mut() {
             match &mut tab.viewer {
@@ -1046,9 +1047,11 @@ impl PeekViewApp {
                     }
                     if key_r {
                         pdf.rotate_cw(ctx);
+                        close_translator = true;
                     }
                     if shift_r {
                         pdf.rotate_ccw(ctx);
+                        close_translator = true;
                     }
                     if zoom_in {
                         pdf.zoom_by(1.18, None, ctx);
@@ -1105,6 +1108,9 @@ impl PeekViewApp {
             }
         }
 
+        if close_translator && self.translator.is_popup_visible() {
+            self.translator.close_popup();
+        }
         if focus_page {
             self.focus_page_input = true;
         }
@@ -1664,6 +1670,9 @@ impl PeekViewApp {
                                 .clicked()
                                 {
                                     pdf.rotate_cw(&ctx);
+                                    if self.translator.is_popup_visible() {
+                                        self.translator.close_popup();
+                                    }
                                 }
                                 if ui_kit::icon_button(
                                     ui,

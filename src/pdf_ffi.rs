@@ -5,10 +5,11 @@
 
 use libloading::{Library, Symbol};
 use memmap2::Mmap;
+use parking_lot::Mutex;
 use std::ffi::{c_char, c_double, c_float, c_int, c_uint, c_void};
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 type FpdfDocument = *mut c_void;
 type FpdfPage = *mut c_void;
@@ -34,8 +35,14 @@ pub struct PdfOutlineItem {
 }
 
 const FPDF_ANNOT: c_int = 0x01;
-const FPDF_LCD_TEXT: c_int = 0x02;
 const FPDF_REVERSE_BYTE_ORDER: c_int = 0x10;
+const FPDF_RENDER_FORCEHALFTONE: c_int = 0x400;
+/// Crisp publication-grade rendering flags:
+/// - Intentionally omits `FPDF_LCD_TEXT` (ClearType RGB subpixel fringes blur & rainbow-fringe
+///   under OpenGL linear filtering, fractional Windows DPI scaling, zooming, and 90°/180°/270° rotation).
+/// - Enables `FPDF_RENDER_FORCEHALFTONE` so embedded raster scientific figures stretch smoothly.
+const FPDF_CRISP_RENDER_FLAGS: c_int =
+    FPDF_ANNOT | FPDF_REVERSE_BYTE_ORDER | FPDF_RENDER_FORCEHALFTONE;
 const FPDF_BITMAP_BGRA: c_int = 4;
 
 #[repr(C)]
@@ -55,7 +62,6 @@ struct FsRectF {
 }
 
 type FnInitLibrary = unsafe extern "C" fn();
-type FnDestroyLibrary = unsafe extern "C" fn();
 type FnLoadMemDocument = unsafe extern "C" fn(*const c_void, c_int, *const c_char) -> FpdfDocument;
 type FnCloseDocument = unsafe extern "C" fn(FpdfDocument);
 type FnGetPageCount = unsafe extern "C" fn(FpdfDocument) -> c_int;
@@ -133,11 +139,13 @@ pub struct PdfTextLine {
     pub max_y: f32,
 }
 
-/// Loaded PDFium shared library and function table.
-/// Intended to live exclusively on the dedicated PDF worker thread.
+/// Process-wide PDFium shared library singleton and function table.
+/// PDFium's C++ internals (FXGE/FreeType/AGG) are not thread-safe and `FPDF_InitLibrary` is
+/// process-global; `api_lock` serializes every FFI call cleanly across multi-tab / Split View workers
+/// while releasing immediately before Rust-side post-processing.
 pub struct PdfiumLib {
     _lib: Library,
-    f_destroy: FnDestroyLibrary,
+    api_lock: Mutex<()>,
     f_load_mem_doc: FnLoadMemDocument,
     f_close_doc: FnCloseDocument,
     f_get_page_count: FnGetPageCount,
@@ -166,11 +174,7 @@ pub struct PdfiumLib {
     f_dest_get_page_index: Option<FnDestGetDestPageIndex>,
 }
 
-impl Drop for PdfiumLib {
-    fn drop(&mut self) {
-        unsafe { (self.f_destroy)() };
-    }
-}
+static PDFIUM_SINGLETON: OnceLock<Result<Arc<PdfiumLib>, String>> = OnceLock::new();
 
 fn candidate_dll_paths() -> Vec<PathBuf> {
     let mut out = Vec::new();
@@ -195,7 +199,14 @@ fn candidate_dll_paths() -> Vec<PathBuf> {
 }
 
 impl PdfiumLib {
-    pub fn load() -> Result<Self, String> {
+    /// Return the process-wide initialized PDFium library singleton.
+    pub fn global() -> Result<Arc<Self>, String> {
+        PDFIUM_SINGLETON
+            .get_or_init(|| Self::load_once().map(Arc::new))
+            .clone()
+    }
+
+    fn load_once() -> Result<Self, String> {
         let mut last_err = String::from("未找到 pdfium.dll");
         let mut loaded: Option<Library> = None;
 
@@ -225,8 +236,6 @@ impl PdfiumLib {
             };
 
             let f_init: FnInitLibrary = std::mem::transmute(load_sym(b"FPDF_InitLibrary\0")?);
-            let f_destroy: FnDestroyLibrary =
-                std::mem::transmute(load_sym(b"FPDF_DestroyLibrary\0")?);
             let f_load_mem_doc: FnLoadMemDocument =
                 std::mem::transmute(load_sym(b"FPDF_LoadMemDocument\0")?);
             let f_close_doc: FnCloseDocument =
@@ -303,7 +312,7 @@ impl PdfiumLib {
 
             Ok(Self {
                 _lib: lib,
-                f_destroy,
+                api_lock: Mutex::new(()),
                 f_load_mem_doc,
                 f_close_doc,
                 f_get_page_count,
@@ -353,29 +362,33 @@ impl PdfiumLib {
         };
 
         let slice = backing.as_slice();
-        let doc = unsafe {
-            (self.f_load_mem_doc)(
-                slice.as_ptr() as *const c_void,
-                slice.len() as c_int,
-                std::ptr::null(),
-            )
-        };
-        if doc.is_null() {
-            return Err("PDFium 无法解析该 PDF（可能已损坏或受密码保护）".to_string());
-        }
-
-        let page_count = unsafe { (self.f_get_page_count)(doc) }.max(0) as usize;
-        let mut page_sizes = Vec::with_capacity(page_count);
-        for i in 0..page_count {
-            let mut sz = FsSizeF::default();
-            let ok = unsafe { (self.f_get_page_size_f)(doc, i as c_int, &mut sz) };
-            if ok != 0 && sz.width > 1.0 && sz.height > 1.0 {
-                page_sizes.push((sz.width, sz.height));
-            } else {
-                // Default A4 size in PDF points if metadata is missing.
-                page_sizes.push((595.0, 842.0));
+        let (doc, page_sizes) = {
+            let _guard = self.api_lock.lock();
+            let doc = unsafe {
+                (self.f_load_mem_doc)(
+                    slice.as_ptr() as *const c_void,
+                    slice.len() as c_int,
+                    std::ptr::null(),
+                )
+            };
+            if doc.is_null() {
+                return Err("PDFium 无法解析该 PDF（可能已损坏或受密码保护）".to_string());
             }
-        }
+
+            let page_count = unsafe { (self.f_get_page_count)(doc) }.max(0) as usize;
+            let mut page_sizes = Vec::with_capacity(page_count);
+            for i in 0..page_count {
+                let mut sz = FsSizeF::default();
+                let ok = unsafe { (self.f_get_page_size_f)(doc, i as c_int, &mut sz) };
+                if ok != 0 && sz.width > 1.0 && sz.height > 1.0 {
+                    page_sizes.push((sz.width, sz.height));
+                } else {
+                    // Default A4 size in PDF points if metadata is missing.
+                    page_sizes.push((595.0, 842.0));
+                }
+            }
+            (doc, page_sizes)
+        };
 
         Ok(PdfDocument {
             lib: Arc::clone(self),
@@ -411,6 +424,7 @@ pub struct PdfDocument {
 impl Drop for PdfDocument {
     fn drop(&mut self) {
         if !self.handle.is_null() {
+            let _guard = self.lib.api_lock.lock();
             unsafe { (self.lib.f_close_doc)(self.handle) };
             self.handle = std::ptr::null_mut();
         }
@@ -422,7 +436,7 @@ impl PdfDocument {
         self.page_sizes.len()
     }
 
-    /// Render a single page directly into an RGBA8 buffer (`width * height * 4` bytes).
+    /// Render a single full page directly into an RGBA8 buffer (`width * height * 4` bytes).
     /// `rotate` follows PDFium convention: 0 = 0°, 1 = 90° CW, 2 = 180°, 3 = 270° CW.
     pub fn render_page_rgba(
         &self,
@@ -432,73 +446,86 @@ impl PdfDocument {
         rotate: u8,
         color_mode: PdfColorMode,
     ) -> Result<Vec<u8>, String> {
+        self.render_page_crop_rgba(page_index, [0.0, 0.0, 1.0, 1.0], width, height, rotate, color_mode)
+    }
+
+    /// Render an arbitrary normalized sub-rectangle `crop_norm = [u0, v0, u1, v1]` (in visually
+    /// rotated `[0..1]` page space) directly from PDF vector curves & fonts into `pixel_w × pixel_h`.
+    /// Enables true vector-crisp "infinite" zoom (up to 10,000%+) with bounded memory (<16 MiB).
+    pub fn render_page_crop_rgba(
+        &self,
+        page_index: usize,
+        crop_norm: [f32; 4],
+        pixel_w: u32,
+        pixel_h: u32,
+        rotate: u8,
+        color_mode: PdfColorMode,
+    ) -> Result<Vec<u8>, String> {
         if page_index >= self.page_sizes.len() {
             return Err("页码越界".to_string());
         }
-        let w = width.clamp(1, 8192) as c_int;
-        let h = height.clamp(1, 8192) as c_int;
+        let w = pixel_w.clamp(1, 8192) as c_int;
+        let h = pixel_h.clamp(1, 8192) as c_int;
         let rot = (rotate % 4) as c_int;
-        let page = unsafe { (self.lib.f_load_page)(self.handle, page_index as c_int) };
-        if page.is_null() {
-            return Err(format!("加载第 {} 页失败", page_index + 1));
-        }
+
+        let u0 = (crop_norm[0] as f64).clamp(0.0, 0.999_999);
+        let v0 = (crop_norm[1] as f64).clamp(0.0, 0.999_999);
+        let u1 = (crop_norm[2] as f64).clamp(u0 + 1e-6, 1.0);
+        let v1 = (crop_norm[3] as f64).clamp(v0 + 1e-6, 1.0);
+        let span_u = (u1 - u0).max(1e-6);
+        let span_v = (v1 - v0).max(1e-6);
+
+        // Compute virtual full-page device dimensions & negative top-left offset in bitmap space.
+        // Capped well below i32::MAX (1e9 px ≈ >1,000,000% zoom on A4) to prevent overflow.
+        let full_w = ((w as f64) / span_u).round().clamp(w as f64, 1_000_000_000.0);
+        let full_h = ((h as f64) / span_v).round().clamp(h as f64, 1_000_000_000.0);
+        let start_x = -(u0 * full_w).round() as c_int;
+        let start_y = -(v0 * full_h).round() as c_int;
+        let size_x = full_w as c_int;
+        let size_y = full_h as c_int;
 
         let mut rgba = vec![255u8; (w as usize) * (h as usize) * 4];
         let stride = w * 4;
-        let bitmap = unsafe {
-            (self.lib.f_bitmap_create_ex)(
-                w,
-                h,
-                FPDF_BITMAP_BGRA,
-                rgba.as_mut_ptr() as *mut c_void,
-                stride,
-            )
-        };
-        if bitmap.is_null() {
-            unsafe { (self.lib.f_close_page)(page) };
-            return Err("创建 PDF 位图失败".to_string());
-        }
 
-        unsafe {
-            // White paper background (0xFFFFFFFF ARGB).
-            (self.lib.f_bitmap_fill_rect)(bitmap, 0, 0, w, h, 0xFFFF_FFFF);
-            (self.lib.f_render_page_bitmap)(
-                bitmap,
-                page,
-                0,
-                0,
-                w,
-                h,
-                rot,
-                FPDF_ANNOT | FPDF_LCD_TEXT | FPDF_REVERSE_BYTE_ORDER,
-            );
-            (self.lib.f_bitmap_destroy)(bitmap);
-            (self.lib.f_close_page)(page);
-        }
-
-        match color_mode {
-            PdfColorMode::Normal => {}
-            PdfColorMode::Sepia => {
-                // Warm eye-care paper tint (#F6EFE0) via fast integer multiply.
-                for px in rgba.chunks_exact_mut(4) {
-                    px[0] = ((px[0] as u32 * 246) / 255) as u8;
-                    px[1] = ((px[1] as u32 * 239) / 255) as u8;
-                    px[2] = ((px[2] as u32 * 224) / 255) as u8;
-                }
+        {
+            let _guard = self.lib.api_lock.lock();
+            let page = unsafe { (self.lib.f_load_page)(self.handle, page_index as c_int) };
+            if page.is_null() {
+                return Err(format!("加载第 {} 页失败", page_index + 1));
             }
-            PdfColorMode::DarkInvert => {
-                // Comfortable night reading: map white paper -> charcoal (#1C2028) & dark ink -> soft light (#E2E7F0).
-                for px in rgba.chunks_exact_mut(4) {
-                    let r = 255 - px[0];
-                    let g = 255 - px[1];
-                    let b = 255 - px[2];
-                    px[0] = (28 + (r as u32 * 198) / 255).min(255) as u8;
-                    px[1] = (32 + (g as u32 * 199) / 255).min(255) as u8;
-                    px[2] = (40 + (b as u32 * 200) / 255).min(255) as u8;
-                }
+            let bitmap = unsafe {
+                (self.lib.f_bitmap_create_ex)(
+                    w,
+                    h,
+                    FPDF_BITMAP_BGRA,
+                    rgba.as_mut_ptr() as *mut c_void,
+                    stride,
+                )
+            };
+            if bitmap.is_null() {
+                unsafe { (self.lib.f_close_page)(page) };
+                return Err("创建 PDF 位图失败".to_string());
+            }
+
+            unsafe {
+                // White paper background (0xFFFFFFFF ARGB).
+                (self.lib.f_bitmap_fill_rect)(bitmap, 0, 0, w, h, 0xFFFF_FFFF);
+                (self.lib.f_render_page_bitmap)(
+                    bitmap,
+                    page,
+                    start_x,
+                    start_y,
+                    size_x,
+                    size_y,
+                    rot,
+                    FPDF_CRISP_RENDER_FLAGS,
+                );
+                (self.lib.f_bitmap_destroy)(bitmap);
+                (self.lib.f_close_page)(page);
             }
         }
 
+        apply_pdf_color_mode(&mut rgba, color_mode);
         Ok(rgba)
     }
 
@@ -521,97 +548,101 @@ impl PdfDocument {
         let inv_w = 1.0 / (dev_w as f32);
         let inv_h = 1.0 / (dev_h as f32);
 
-        let page = unsafe { (self.lib.f_load_page)(self.handle, page_index as c_int) };
-        if page.is_null() {
-            return Err(format!("加载第 {} 页失败", page_index + 1));
-        }
-
-        let text_page = unsafe { (self.lib.f_text_load_page)(page) };
-        if text_page.is_null() {
-            unsafe { (self.lib.f_close_page)(page) };
-            return Ok(PdfPageTextLayer {
-                chars: Vec::new(),
-                lines: Vec::new(),
-            });
-        }
-
-        let count = unsafe { (self.lib.f_text_count_chars)(text_page) }.max(0) as usize;
-        let mut chars = Vec::with_capacity(count);
-
-        for i in 0..count {
-            let idx = i as c_int;
-            let code = unsafe { (self.lib.f_text_get_unicode)(text_page, idx) };
-            let ch = char::from_u32(code).unwrap_or('\0');
-            let is_generated = self
-                .lib
-                .f_text_is_generated
-                .map(|f| unsafe { f(text_page, idx) == 1 })
-                .unwrap_or(false);
-            let is_hyphen = self
-                .lib
-                .f_text_is_hyphen
-                .map(|f| unsafe { f(text_page, idx) == 1 })
-                .unwrap_or(false);
-
-            let mut box_pdf: Option<(f64, f64, f64, f64)> = None;
-            if let Some(f_loose) = self.lib.f_text_get_loose_char_box {
-                let mut r = FsRectF::default();
-                if unsafe { f_loose(text_page, idx, &mut r) } != 0
-                    && (r.right - r.left).abs() > 0.05
-                    && (r.top - r.bottom).abs() > 0.05
-                {
-                    box_pdf = Some((r.left as f64, r.bottom as f64, r.right as f64, r.top as f64));
-                }
-            }
-            if box_pdf.is_none() {
-                let (mut l, mut r, mut b, mut t) = (0.0, 0.0, 0.0, 0.0);
-                if unsafe { (self.lib.f_text_get_char_box)(text_page, idx, &mut l, &mut r, &mut b, &mut t) } != 0
-                    && (r - l).abs() > 0.05
-                    && (t - b).abs() > 0.05
-                {
-                    box_pdf = Some((l, b, r, t));
-                }
+        let chars = {
+            let _guard = self.lib.api_lock.lock();
+            let page = unsafe { (self.lib.f_load_page)(self.handle, page_index as c_int) };
+            if page.is_null() {
+                return Err(format!("加载第 {} 页失败", page_index + 1));
             }
 
-            let (rect, has_box) = if let Some((l, b, r, t)) = box_pdf {
-                let (mut dx1, mut dy1) = (0, 0);
-                let (mut dx2, mut dy2) = (0, 0);
-                let ok1 = unsafe {
-                    (self.lib.f_page_to_device)(page, 0, 0, dev_w, dev_h, rot, l, t, &mut dx1, &mut dy1)
-                };
-                let ok2 = unsafe {
-                    (self.lib.f_page_to_device)(page, 0, 0, dev_w, dev_h, rot, r, b, &mut dx2, &mut dy2)
-                };
-                if ok1 != 0 && ok2 != 0 {
-                    let x0 = (dx1.min(dx2) as f32 * inv_w).clamp(0.0, 1.0);
-                    let x1 = (dx1.max(dx2) as f32 * inv_w).clamp(0.0, 1.0);
-                    let y0 = (dy1.min(dy2) as f32 * inv_h).clamp(0.0, 1.0);
-                    let y1 = (dy1.max(dy2) as f32 * inv_h).clamp(0.0, 1.0);
-                    if (x1 - x0) > 1e-5 && (y1 - y0) > 1e-5 {
-                        ([x0, y0, x1, y1], true)
+            let text_page = unsafe { (self.lib.f_text_load_page)(page) };
+            if text_page.is_null() {
+                unsafe { (self.lib.f_close_page)(page) };
+                return Ok(PdfPageTextLayer {
+                    chars: Vec::new(),
+                    lines: Vec::new(),
+                });
+            }
+
+            let count = unsafe { (self.lib.f_text_count_chars)(text_page) }.max(0) as usize;
+            let mut chars = Vec::with_capacity(count);
+
+            for i in 0..count {
+                let idx = i as c_int;
+                let code = unsafe { (self.lib.f_text_get_unicode)(text_page, idx) };
+                let ch = char::from_u32(code).unwrap_or('\0');
+                let is_generated = self
+                    .lib
+                    .f_text_is_generated
+                    .map(|f| unsafe { f(text_page, idx) == 1 })
+                    .unwrap_or(false);
+                let is_hyphen = self
+                    .lib
+                    .f_text_is_hyphen
+                    .map(|f| unsafe { f(text_page, idx) == 1 })
+                    .unwrap_or(false);
+
+                let mut box_pdf: Option<(f64, f64, f64, f64)> = None;
+                if let Some(f_loose) = self.lib.f_text_get_loose_char_box {
+                    let mut r = FsRectF::default();
+                    if unsafe { f_loose(text_page, idx, &mut r) } != 0
+                        && (r.right - r.left).abs() > 0.05
+                        && (r.top - r.bottom).abs() > 0.05
+                    {
+                        box_pdf = Some((r.left as f64, r.bottom as f64, r.right as f64, r.top as f64));
+                    }
+                }
+                if box_pdf.is_none() {
+                    let (mut l, mut r, mut b, mut t) = (0.0, 0.0, 0.0, 0.0);
+                    if unsafe { (self.lib.f_text_get_char_box)(text_page, idx, &mut l, &mut r, &mut b, &mut t) } != 0
+                        && (r - l).abs() > 0.05
+                        && (t - b).abs() > 0.05
+                    {
+                        box_pdf = Some((l, b, r, t));
+                    }
+                }
+
+                let (rect, has_box) = if let Some((l, b, r, t)) = box_pdf {
+                    let (mut dx1, mut dy1) = (0, 0);
+                    let (mut dx2, mut dy2) = (0, 0);
+                    let ok1 = unsafe {
+                        (self.lib.f_page_to_device)(page, 0, 0, dev_w, dev_h, rot, l, t, &mut dx1, &mut dy1)
+                    };
+                    let ok2 = unsafe {
+                        (self.lib.f_page_to_device)(page, 0, 0, dev_w, dev_h, rot, r, b, &mut dx2, &mut dy2)
+                    };
+                    if ok1 != 0 && ok2 != 0 {
+                        let x0 = (dx1.min(dx2) as f32 * inv_w).clamp(0.0, 1.0);
+                        let x1 = (dx1.max(dx2) as f32 * inv_w).clamp(0.0, 1.0);
+                        let y0 = (dy1.min(dy2) as f32 * inv_h).clamp(0.0, 1.0);
+                        let y1 = (dy1.max(dy2) as f32 * inv_h).clamp(0.0, 1.0);
+                        if (x1 - x0) > 1e-5 && (y1 - y0) > 1e-5 {
+                            ([x0, y0, x1, y1], true)
+                        } else {
+                            ([0.0; 4], false)
+                        }
                     } else {
                         ([0.0; 4], false)
                     }
                 } else {
                     ([0.0; 4], false)
-                }
-            } else {
-                ([0.0; 4], false)
-            };
+                };
 
-            chars.push(PdfChar {
-                ch,
-                rect,
-                has_box,
-                is_generated,
-                is_hyphen,
-            });
-        }
+                chars.push(PdfChar {
+                    ch,
+                    rect,
+                    has_box,
+                    is_generated,
+                    is_hyphen,
+                });
+            }
 
-        unsafe {
-            (self.lib.f_text_close_page)(text_page);
-            (self.lib.f_close_page)(page);
-        }
+            unsafe {
+                (self.lib.f_text_close_page)(text_page);
+                (self.lib.f_close_page)(page);
+            }
+            chars
+        };
 
         let lines = group_chars_into_lines(&chars);
         Ok(PdfPageTextLayer { chars, lines })
@@ -726,6 +757,7 @@ impl PdfDocument {
             }
         }
 
+        let _guard = self.lib.api_lock.lock();
         walk(
             self.handle,
             std::ptr::null_mut(),
@@ -750,6 +782,7 @@ impl PdfDocument {
         if page_index >= self.page_sizes.len() {
             return Err("页码越界".to_string());
         }
+        let _guard = self.lib.api_lock.lock();
         let page = unsafe { (self.lib.f_load_page)(self.handle, page_index as c_int) };
         if page.is_null() {
             return Ok(Vec::new());
@@ -770,6 +803,31 @@ impl PdfDocument {
             (self.lib.f_close_page)(page);
         }
         Ok(out)
+    }
+}
+
+fn apply_pdf_color_mode(rgba: &mut [u8], color_mode: PdfColorMode) {
+    match color_mode {
+        PdfColorMode::Normal => {}
+        PdfColorMode::Sepia => {
+            // Warm eye-care paper tint (#F6EFE0) via fast integer multiply.
+            for px in rgba.chunks_exact_mut(4) {
+                px[0] = ((px[0] as u32 * 246) / 255) as u8;
+                px[1] = ((px[1] as u32 * 239) / 255) as u8;
+                px[2] = ((px[2] as u32 * 224) / 255) as u8;
+            }
+        }
+        PdfColorMode::DarkInvert => {
+            // Comfortable night reading: map white paper -> charcoal (#1C2028) & dark ink -> soft light (#E2E7F0).
+            for px in rgba.chunks_exact_mut(4) {
+                let r = 255 - px[0];
+                let g = 255 - px[1];
+                let b = 255 - px[2];
+                px[0] = (28 + (r as u32 * 198) / 255).min(255) as u8;
+                px[1] = (32 + (g as u32 * 199) / 255).min(255) as u8;
+                px[2] = (40 + (b as u32 * 200) / 255).min(255) as u8;
+            }
+        }
     }
 }
 

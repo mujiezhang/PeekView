@@ -1033,7 +1033,14 @@ pub fn zoom_capsule(
 ) -> ZoomAction {
     let height = 26.0;
     let btn_w = 24.0;
-    let pct_w = 46.0;
+    let pct_label = format!("{:.0}%", zoom_pct);
+    let pct_w = if pct_label.len() >= 6 {
+        62.0
+    } else if pct_label.len() >= 5 {
+        54.0
+    } else {
+        46.0
+    };
     let total_w = btn_w + pct_w + btn_w;
 
     let (rect, _) = ui.allocate_exact_size(Vec2::new(total_w, height), Sense::hover());
@@ -1092,7 +1099,7 @@ pub fn zoom_capsule(
         p.text(
             r_pct.center(),
             Align2::CENTER_CENTER,
-            format!("{:.0}%", zoom_pct),
+            &pct_label,
             FontId::proportional(11.8),
             pal.text,
         );

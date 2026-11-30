@@ -28,8 +28,29 @@ const PAGE_GAP: f32 = 16.0;
 const SPREAD_COL_GAP: f32 = 16.0;
 const MAX_CACHED_PAGES: usize = 24;
 const MAX_CACHED_THUMBS: usize = 48;
-const MAX_RENDER_SIDE: u32 = 4096;
+/// Crisp full-page base texture cap (covers 100%-250% reading in 1:1 physical pixels while keeping RAM lean).
+const MAX_BASE_SIDE: u32 = 2400;
+/// Viewport-cropped crisp vector patch cap for true "infinite" zoom (up to 10,000%+) with bounded memory.
+const MAX_PATCH_SIDE: u32 = 3072;
+const MIN_PDF_ZOOM: f32 = 0.15;
+const MAX_PDF_ZOOM: f32 = 133.3334; // 10,000% at 96 DPI (96/72 * 100)
 const THUMB_WIDTH_PX: u32 = 170;
+const MAX_TEX_UPLOADS_PER_FRAME: usize = 2;
+const MAX_THUMB_UPLOADS_PER_FRAME: usize = 4;
+
+#[inline]
+fn crisp_mipmap_tex_options() -> TextureOptions {
+    TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear))
+}
+
+#[inline]
+fn snap_rect_to_pixels(r: Rect, ppp: f32) -> Rect {
+    let p = ppp.max(0.5);
+    Rect::from_min_max(
+        Pos2::new((r.min.x * p).round() / p, (r.min.y * p).round() / p),
+        Pos2::new((r.max.x * p).round() / p, (r.max.y * p).round() / p),
+    )
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PdfPageLayout {
@@ -66,17 +87,41 @@ struct PdfSearchHit {
 struct CachedPageTex {
     tex: TextureHandle,
     pixel_w: u32,
+    pixel_h: u32,
+    rendered_rot: u8,
+    rendered_color: PdfColorMode,
+    epoch: u64,
+}
+
+struct ActivePdfPatch {
+    patch_id: u64,
+    crop_norm: [f32; 4],
+    pixel_w: u32,
+    pixel_h: u32,
+    epoch: u64,
+    tex: TextureHandle,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RequestedPdfPatch {
+    patch_id: u64,
+    crop_norm: [f32; 4],
+    pixel_w: u32,
+    pixel_h: u32,
+    epoch: u64,
 }
 
 enum PdfCommand {
     OpenDoc {
         gen_id: u64,
+        epoch: u64,
         path: PathBuf,
         initial_width_px: u32,
         color_mode: PdfColorMode,
     },
     RenderPage {
         gen_id: u64,
+        epoch: u64,
         page_index: usize,
         width: u32,
         height: u32,
@@ -84,8 +129,20 @@ enum PdfCommand {
         color_mode: PdfColorMode,
         need_text: bool,
     },
+    RenderPatch {
+        gen_id: u64,
+        epoch: u64,
+        patch_id: u64,
+        page_index: usize,
+        crop_norm: [f32; 4],
+        width: u32,
+        height: u32,
+        rotate: u8,
+        color_mode: PdfColorMode,
+    },
     ExtractText {
         gen_id: u64,
+        epoch: u64,
         page_index: usize,
         rotate: u8,
     },
@@ -100,6 +157,7 @@ enum PdfCommand {
 
 struct ThumbCommand {
     gen_id: u64,
+    epoch: u64,
     page_index: usize,
     width: u32,
     height: u32,
@@ -119,21 +177,37 @@ enum PdfEvent {
     },
     PageRendered {
         gen_id: u64,
+        epoch: u64,
         page_index: usize,
         width: u32,
         height: u32,
+        rotate: u8,
+        color_mode: PdfColorMode,
         rgba: Vec<u8>,
         text_layer: Option<PdfPageTextLayer>,
     },
+    PatchRendered {
+        gen_id: u64,
+        epoch: u64,
+        patch_id: u64,
+        page_index: usize,
+        crop_norm: [f32; 4],
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    },
     ThumbRendered {
         gen_id: u64,
+        epoch: u64,
         page_index: usize,
         width: u32,
         height: u32,
+        rotate: u8,
         rgba: Vec<u8>,
     },
     TextReady {
         gen_id: u64,
+        epoch: u64,
         page_index: usize,
         text_layer: PdfPageTextLayer,
     },
@@ -148,6 +222,8 @@ enum PdfEvent {
 /// Preload handle created in `main()` before GPU init so Page 1 renders in parallel with window creation.
 pub struct PdfPreload {
     active_gen: Arc<AtomicU64>,
+    view_epoch: Arc<AtomicU64>,
+    active_patch_id: Arc<AtomicU64>,
     active_search: Arc<AtomicU64>,
     cmd_tx: Sender<PdfCommand>,
     thumb_tx: Sender<ThumbCommand>,
@@ -160,6 +236,8 @@ pub struct PdfPreload {
 impl PdfPreload {
     pub fn start(path: PathBuf, color_mode: PdfColorMode) -> Self {
         let active_gen = Arc::new(AtomicU64::new(1));
+        let view_epoch = Arc::new(AtomicU64::new(0));
+        let active_patch_id = Arc::new(AtomicU64::new(0));
         let active_search = Arc::new(AtomicU64::new(0));
         let (cmd_tx, cmd_rx) = unbounded();
         let (thumb_tx, thumb_rx) = unbounded();
@@ -168,6 +246,8 @@ impl PdfPreload {
 
         spawn_pdf_worker(
             Arc::clone(&active_gen),
+            Arc::clone(&view_epoch),
+            Arc::clone(&active_patch_id),
             Arc::clone(&active_search),
             cmd_rx,
             thumb_rx,
@@ -177,13 +257,16 @@ impl PdfPreload {
 
         let _ = cmd_tx.send(PdfCommand::OpenDoc {
             gen_id: 1,
+            epoch: 0,
             path: path.clone(),
-            initial_width_px: 1400,
+            initial_width_px: 1800,
             color_mode,
         });
 
         Self {
             active_gen,
+            view_epoch,
+            active_patch_id,
             active_search,
             cmd_tx,
             thumb_tx,
@@ -195,8 +278,20 @@ impl PdfPreload {
     }
 }
 
+struct PendingSearch {
+    gen_id: u64,
+    search_id: u64,
+    needle_chars: Vec<char>,
+    case_sensitive: bool,
+    next_page: usize,
+    total_pages: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_pdf_worker(
     active_gen: Arc<AtomicU64>,
+    view_epoch: Arc<AtomicU64>,
+    active_patch_id: Arc<AtomicU64>,
     active_search: Arc<AtomicU64>,
     cmd_rx: Receiver<PdfCommand>,
     thumb_rx: Receiver<ThumbCommand>,
@@ -215,20 +310,35 @@ fn spawn_pdf_worker(
             let mut pdfium: Option<Arc<PdfiumLib>> = None;
             let mut doc: Option<PdfDocument> = None;
             let mut doc_gen: u64 = 0;
+            let mut pending_search: Option<PendingSearch> = None;
+            let mut cmd_queue: VecDeque<PdfCommand> = VecDeque::new();
 
             loop {
-                // Always prioritize main viewport commands over low-priority sidebar thumbnails.
+                while let Ok(c) = cmd_rx.try_recv() {
+                    cmd_queue.push_back(c);
+                }
+
+                // Priority: 1. Main viewport commands  2. Chunked search slice  3. Sidebar thumbnails
                 enum NextWork {
                     Main(PdfCommand),
+                    SearchSlice,
                     Thumb(ThumbCommand),
                     Done,
                 }
-                let work = if let Ok(c) = cmd_rx.try_recv() {
+                let work = if let Some(c) = cmd_queue.pop_front() {
                     NextWork::Main(c)
+                } else if pending_search.is_some() {
+                    NextWork::SearchSlice
                 } else {
                     select_biased! {
                         recv(cmd_rx) -> msg => match msg {
-                            Ok(c) => NextWork::Main(c),
+                            Ok(c) => {
+                                cmd_queue.push_back(c);
+                                while let Ok(more) = cmd_rx.try_recv() {
+                                    cmd_queue.push_back(more);
+                                }
+                                NextWork::Main(cmd_queue.pop_front().unwrap())
+                            }
                             Err(_) => NextWork::Done,
                         },
                         recv(thumb_rx) -> msg => match msg {
@@ -240,8 +350,76 @@ fn spawn_pdf_worker(
 
                 match work {
                     NextWork::Done => break,
+                    NextWork::SearchSlice => {
+                        let Some(mut st) = pending_search.take() else {
+                            continue;
+                        };
+                        if active_gen.load(Ordering::Acquire) != st.gen_id
+                            || active_search.load(Ordering::Acquire) != st.search_id
+                            || doc_gen != st.gen_id
+                        {
+                            continue;
+                        }
+                        let Some(d) = &doc else { continue };
+                        let mut batch_hits: Vec<PdfSearchHit> = Vec::new();
+                        let end_p = (st.next_page + 4).min(st.total_pages);
+                        let nlen = st.needle_chars.len();
+                        for p in st.next_page..end_p {
+                            if active_gen.load(Ordering::Acquire) != st.gen_id
+                                || active_search.load(Ordering::Acquire) != st.search_id
+                            {
+                                break;
+                            }
+                            if let Ok(page_chars) = d.extract_page_plain_chars(p) {
+                                let hay: Vec<char> = if st.case_sensitive {
+                                    page_chars
+                                } else {
+                                    page_chars
+                                        .iter()
+                                        .map(|c| c.to_lowercase().next().unwrap_or(*c))
+                                        .collect()
+                                };
+                                if hay.len() >= nlen {
+                                    let mut i = 0usize;
+                                    while i + nlen <= hay.len() {
+                                        if hay[i..i + nlen] == st.needle_chars[..] {
+                                            batch_hits.push(PdfSearchHit {
+                                                page: p,
+                                                char_start: i,
+                                                char_end: i + nlen,
+                                            });
+                                            i += nlen;
+                                        } else {
+                                            i += 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        st.next_page = end_p;
+                        let done = st.next_page >= st.total_pages;
+                        if active_gen.load(Ordering::Acquire) == st.gen_id
+                            && active_search.load(Ordering::Acquire) == st.search_id
+                        {
+                            if !batch_hits.is_empty() || done {
+                                let _ = evt_tx.send(PdfEvent::SearchProgress {
+                                    gen_id: st.gen_id,
+                                    search_id: st.search_id,
+                                    hits: batch_hits,
+                                    done,
+                                });
+                                wake();
+                            }
+                            if !done {
+                                pending_search = Some(st);
+                            }
+                        }
+                    }
                     NextWork::Thumb(t) => {
-                        if active_gen.load(Ordering::Acquire) != t.gen_id || doc_gen != t.gen_id {
+                        if active_gen.load(Ordering::Acquire) != t.gen_id
+                            || doc_gen != t.gen_id
+                            || view_epoch.load(Ordering::Acquire) != t.epoch
+                        {
                             continue;
                         }
                         if let Some(d) = &doc {
@@ -252,12 +430,16 @@ fn spawn_pdf_worker(
                                 t.rotate,
                                 t.color_mode,
                             ) {
-                                if active_gen.load(Ordering::Acquire) == t.gen_id {
+                                if active_gen.load(Ordering::Acquire) == t.gen_id
+                                    && view_epoch.load(Ordering::Acquire) == t.epoch
+                                {
                                     let _ = evt_tx.send(PdfEvent::ThumbRendered {
                                         gen_id: t.gen_id,
+                                        epoch: t.epoch,
                                         page_index: t.page_index,
                                         width: t.width,
                                         height: t.height,
+                                        rotate: t.rotate,
                                         rgba,
                                     });
                                     wake();
@@ -267,10 +449,12 @@ fn spawn_pdf_worker(
                     }
                     NextWork::Main(cmd) => match cmd {
                         PdfCommand::CloseDoc => {
+                            pending_search = None;
                             doc = None;
                         }
                         PdfCommand::OpenDoc {
                             gen_id,
+                            epoch,
                             path,
                             initial_width_px,
                             color_mode,
@@ -278,9 +462,10 @@ fn spawn_pdf_worker(
                             if active_gen.load(Ordering::Acquire) != gen_id {
                                 continue;
                             }
+                            pending_search = None;
                             if pdfium.is_none() {
-                                match PdfiumLib::load() {
-                                    Ok(lib) => pdfium = Some(Arc::new(lib)),
+                                match PdfiumLib::global() {
+                                    Ok(lib) => pdfium = Some(lib),
                                     Err(e) => {
                                         let _ = evt_tx.send(PdfEvent::DocError { gen_id, error: e });
                                         wake();
@@ -307,20 +492,27 @@ fn spawn_pdf_worker(
 
                                     // Immediately render Page 1 + text layer right away for fastest possible first screen!
                                     if let (Some(d), Some(&(pw, ph))) = (&doc, sizes.first()) {
-                                        if active_gen.load(Ordering::Acquire) == gen_id {
-                                            let w = initial_width_px.clamp(320, 2400);
+                                        if active_gen.load(Ordering::Acquire) == gen_id
+                                            && view_epoch.load(Ordering::Acquire) == epoch
+                                        {
+                                            let w = initial_width_px.clamp(320, MAX_BASE_SIDE);
                                             let h = ((w as f32 * ph / pw.max(1.0)).round() as u32)
-                                                .clamp(320, 3600);
+                                                .clamp(320, MAX_BASE_SIDE);
                                             if let Ok(rgba) =
                                                 d.render_page_rgba(0, w, h, 0, color_mode)
                                             {
                                                 let text_layer = d.extract_page_text(0, 0).ok();
-                                                if active_gen.load(Ordering::Acquire) == gen_id {
+                                                if active_gen.load(Ordering::Acquire) == gen_id
+                                                    && view_epoch.load(Ordering::Acquire) == epoch
+                                                {
                                                     let _ = evt_tx.send(PdfEvent::PageRendered {
                                                         gen_id,
+                                                        epoch,
                                                         page_index: 0,
                                                         width: w,
                                                         height: h,
+                                                        rotate: 0,
+                                                        color_mode,
                                                         rgba,
                                                         text_layer,
                                                     });
@@ -340,6 +532,7 @@ fn spawn_pdf_worker(
                         }
                         PdfCommand::RenderPage {
                             gen_id,
+                            epoch,
                             page_index,
                             width,
                             height,
@@ -347,7 +540,19 @@ fn spawn_pdf_worker(
                             color_mode,
                             need_text,
                         } => {
-                            if active_gen.load(Ordering::Acquire) != gen_id || doc_gen != gen_id {
+                            if active_gen.load(Ordering::Acquire) != gen_id
+                                || doc_gen != gen_id
+                                || view_epoch.load(Ordering::Acquire) != epoch
+                            {
+                                continue;
+                            }
+                            // Coalesce superseded renders for the same page queued during rapid resize/zoom.
+                            let superseded = cmd_queue.iter().any(|later| match later {
+                                PdfCommand::CloseDoc | PdfCommand::OpenDoc { .. } => true,
+                                PdfCommand::RenderPage { page_index: p, .. } => *p == page_index,
+                                _ => false,
+                            });
+                            if superseded {
                                 continue;
                             }
                             if let Some(d) = &doc {
@@ -358,7 +563,9 @@ fn spawn_pdf_worker(
                                     rotate,
                                     color_mode,
                                 ) {
-                                    if active_gen.load(Ordering::Acquire) != gen_id {
+                                    if active_gen.load(Ordering::Acquire) != gen_id
+                                        || view_epoch.load(Ordering::Acquire) != epoch
+                                    {
                                         continue;
                                     }
                                     let text_layer = if need_text {
@@ -366,12 +573,17 @@ fn spawn_pdf_worker(
                                     } else {
                                         None
                                     };
-                                    if active_gen.load(Ordering::Acquire) == gen_id {
+                                    if active_gen.load(Ordering::Acquire) == gen_id
+                                        && view_epoch.load(Ordering::Acquire) == epoch
+                                    {
                                         let _ = evt_tx.send(PdfEvent::PageRendered {
                                             gen_id,
+                                            epoch,
                                             page_index,
                                             width,
                                             height,
+                                            rotate,
+                                            color_mode,
                                             rgba,
                                             text_layer,
                                         });
@@ -380,19 +592,79 @@ fn spawn_pdf_worker(
                                 }
                             }
                         }
+                        PdfCommand::RenderPatch {
+                            gen_id,
+                            epoch,
+                            patch_id,
+                            page_index,
+                            crop_norm,
+                            width,
+                            height,
+                            rotate,
+                            color_mode,
+                        } => {
+                            if active_gen.load(Ordering::Acquire) != gen_id
+                                || doc_gen != gen_id
+                                || view_epoch.load(Ordering::Acquire) != epoch
+                                || active_patch_id.load(Ordering::Acquire) > patch_id + 1
+                            {
+                                continue;
+                            }
+                            let superseded = cmd_queue.iter().any(|later| match later {
+                                PdfCommand::CloseDoc | PdfCommand::OpenDoc { .. } => true,
+                                PdfCommand::RenderPatch { page_index: p, .. } => *p == page_index,
+                                _ => false,
+                            });
+                            if superseded {
+                                continue;
+                            }
+                            if let Some(d) = &doc {
+                                if let Ok(rgba) = d.render_page_crop_rgba(
+                                    page_index,
+                                    crop_norm,
+                                    width,
+                                    height,
+                                    rotate,
+                                    color_mode,
+                                ) {
+                                    if active_gen.load(Ordering::Acquire) == gen_id
+                                        && view_epoch.load(Ordering::Acquire) == epoch
+                                    {
+                                        let _ = evt_tx.send(PdfEvent::PatchRendered {
+                                            gen_id,
+                                            epoch,
+                                            patch_id,
+                                            page_index,
+                                            crop_norm,
+                                            width,
+                                            height,
+                                            rgba,
+                                        });
+                                        wake();
+                                    }
+                                }
+                            }
+                        }
                         PdfCommand::ExtractText {
                             gen_id,
+                            epoch,
                             page_index,
                             rotate,
                         } => {
-                            if active_gen.load(Ordering::Acquire) != gen_id || doc_gen != gen_id {
+                            if active_gen.load(Ordering::Acquire) != gen_id
+                                || doc_gen != gen_id
+                                || view_epoch.load(Ordering::Acquire) != epoch
+                            {
                                 continue;
                             }
                             if let Some(d) = &doc {
                                 if let Ok(text_layer) = d.extract_page_text(page_index, rotate) {
-                                    if active_gen.load(Ordering::Acquire) == gen_id {
+                                    if active_gen.load(Ordering::Acquire) == gen_id
+                                        && view_epoch.load(Ordering::Acquire) == epoch
+                                    {
                                         let _ = evt_tx.send(PdfEvent::TextReady {
                                             gen_id,
+                                            epoch,
                                             page_index,
                                             text_layer,
                                         });
@@ -420,7 +692,8 @@ fn spawn_pdf_worker(
                             } else {
                                 query.to_lowercase().chars().collect()
                             };
-                            if needle_chars.is_empty() {
+                            if needle_chars.is_empty() || total_pages == 0 {
+                                pending_search = None;
                                 let _ = evt_tx.send(PdfEvent::SearchProgress {
                                     gen_id,
                                     search_id,
@@ -430,67 +703,14 @@ fn spawn_pdf_worker(
                                 wake();
                                 continue;
                             }
-
-                            let mut batch_hits: Vec<PdfSearchHit> = Vec::new();
-                            let mut last_flush = Instant::now();
-
-                            for p in 0..total_pages {
-                                if active_gen.load(Ordering::Acquire) != gen_id
-                                    || active_search.load(Ordering::Acquire) != search_id
-                                {
-                                    break;
-                                }
-                                if let Ok(page_chars) = d.extract_page_plain_chars(p) {
-                                    let hay: Vec<char> = if case_sensitive {
-                                        page_chars
-                                    } else {
-                                        page_chars
-                                            .iter()
-                                            .map(|c| c.to_lowercase().next().unwrap_or(*c))
-                                            .collect()
-                                    };
-                                    let nlen = needle_chars.len();
-                                    if hay.len() >= nlen {
-                                        let mut i = 0usize;
-                                        while i + nlen <= hay.len() {
-                                            if hay[i..i + nlen] == needle_chars[..] {
-                                                batch_hits.push(PdfSearchHit {
-                                                    page: p,
-                                                    char_start: i,
-                                                    char_end: i + nlen,
-                                                });
-                                                i += nlen;
-                                            } else {
-                                                i += 1;
-                                            }
-                                        }
-                                    }
-                                }
-                                if !batch_hits.is_empty()
-                                    && last_flush.elapsed() >= Duration::from_millis(45)
-                                {
-                                    let _ = evt_tx.send(PdfEvent::SearchProgress {
-                                        gen_id,
-                                        search_id,
-                                        hits: std::mem::take(&mut batch_hits),
-                                        done: false,
-                                    });
-                                    wake();
-                                    last_flush = Instant::now();
-                                }
-                            }
-
-                            if active_gen.load(Ordering::Acquire) == gen_id
-                                && active_search.load(Ordering::Acquire) == search_id
-                            {
-                                let _ = evt_tx.send(PdfEvent::SearchProgress {
-                                    gen_id,
-                                    search_id,
-                                    hits: batch_hits,
-                                    done: true,
-                                });
-                                wake();
-                            }
+                            pending_search = Some(PendingSearch {
+                                gen_id,
+                                search_id,
+                                needle_chars,
+                                case_sensitive,
+                                next_page: 0,
+                                total_pages,
+                            });
                         }
                     },
                 }
@@ -501,8 +721,12 @@ fn spawn_pdf_worker(
 
 pub struct PdfViewer {
     active_gen: Arc<AtomicU64>,
+    view_epoch: Arc<AtomicU64>,
+    active_patch_id: Arc<AtomicU64>,
     active_search: Arc<AtomicU64>,
     current_gen: u64,
+    current_epoch: u64,
+    patch_seq: u64,
     current_search_id: u64,
     cmd_tx: Sender<PdfCommand>,
     thumb_tx: Sender<ThumbCommand>,
@@ -520,7 +744,7 @@ pub struct PdfViewer {
     pub show_sidebar: bool,
     sidebar_user_toggled: bool,
     pub sidebar_tab: SidebarTab,
-    thumb_textures: HashMap<usize, TextureHandle>,
+    thumb_textures: HashMap<usize, (TextureHandle, u8, u64)>,
     thumb_lru: VecDeque<usize>,
     in_flight_thumbs: HashSet<usize>,
     sidebar_follow_page: Option<usize>,
@@ -529,22 +753,26 @@ pub struct PdfViewer {
     pub page_layout: PdfPageLayout,
     pub rotation_quarters: u8,
     pub color_mode: PdfColorMode,
+    last_view_invalidation: Instant,
 
-    // Cached page bitmaps & text layers
+    // Cached page bitmaps, crisp zoomed vector patches & text layers
     page_textures: HashMap<usize, CachedPageTex>,
     page_lru: VecDeque<usize>,
-    in_flight_renders: HashMap<usize, (u32, u32)>,
+    in_flight_renders: HashMap<usize, (u32, u32, u64)>,
+    page_patches: HashMap<usize, ActivePdfPatch>,
+    in_flight_patches: HashMap<usize, RequestedPdfPatch>,
+    last_patch_dispatch: Instant,
     text_layers: HashMap<usize, PdfPageTextLayer>,
     in_flight_text: HashSet<usize>,
 
-    // Continuous scroll & zoom state (smooth 120 FPS motion)
+    // Continuous scroll & zoom state (f64 scroll for sub-pixel accuracy at 10,000% zoom!)
     pub fit_mode: PdfFitMode,
     pub zoom: f32, // logical pixels per PDF point (1.0 = 72 DPI, 1.333 = 96 DPI 100%)
     target_zoom: f32,
-    scroll_y: f32,
-    target_scroll_y: f32,
-    scroll_x: f32,
-    target_scroll_x: f32,
+    scroll_y: f64,
+    target_scroll_y: f64,
+    scroll_x: f64,
+    target_scroll_x: f64,
     last_zoom_change: Instant,
     last_viewport_rect: Rect,
 
@@ -586,6 +814,8 @@ impl Drop for PdfViewer {
 impl PdfViewer {
     pub fn new(ctx: Context) -> Self {
         let active_gen = Arc::new(AtomicU64::new(0));
+        let view_epoch = Arc::new(AtomicU64::new(0));
+        let active_patch_id = Arc::new(AtomicU64::new(0));
         let active_search = Arc::new(AtomicU64::new(0));
         let (cmd_tx, cmd_rx) = unbounded();
         let (thumb_tx, thumb_rx) = unbounded();
@@ -593,6 +823,8 @@ impl PdfViewer {
         let ctx_slot = Arc::new(parking_lot::Mutex::new(Some(ctx)));
         spawn_pdf_worker(
             Arc::clone(&active_gen),
+            Arc::clone(&view_epoch),
+            Arc::clone(&active_patch_id),
             Arc::clone(&active_search),
             cmd_rx,
             thumb_rx,
@@ -601,6 +833,8 @@ impl PdfViewer {
         );
         Self::empty_with_handles(
             active_gen,
+            view_epoch,
+            active_patch_id,
             active_search,
             0,
             cmd_tx,
@@ -617,6 +851,8 @@ impl PdfViewer {
         *preload.ctx_slot.lock() = Some(ctx);
         Self::empty_with_handles(
             preload.active_gen,
+            preload.view_epoch,
+            preload.active_patch_id,
             preload.active_search,
             1,
             preload.cmd_tx,
@@ -632,6 +868,8 @@ impl PdfViewer {
     #[allow(clippy::too_many_arguments)]
     fn empty_with_handles(
         active_gen: Arc<AtomicU64>,
+        view_epoch: Arc<AtomicU64>,
+        active_patch_id: Arc<AtomicU64>,
         active_search: Arc<AtomicU64>,
         current_gen: u64,
         cmd_tx: Sender<PdfCommand>,
@@ -644,8 +882,12 @@ impl PdfViewer {
     ) -> Self {
         Self {
             active_gen,
+            view_epoch,
+            active_patch_id,
             active_search,
             current_gen,
+            current_epoch: 0,
+            patch_seq: 0,
             current_search_id: 0,
             cmd_tx,
             thumb_tx,
@@ -667,9 +909,13 @@ impl PdfViewer {
             page_layout: PdfPageLayout::SinglePage,
             rotation_quarters: 0,
             color_mode,
+            last_view_invalidation: Instant::now() - Duration::from_secs(1),
             page_textures: HashMap::new(),
             page_lru: VecDeque::new(),
             in_flight_renders: HashMap::new(),
+            page_patches: HashMap::new(),
+            in_flight_patches: HashMap::new(),
+            last_patch_dispatch: Instant::now() - Duration::from_secs(1),
             text_layers: HashMap::new(),
             in_flight_text: HashSet::new(),
             fit_mode: PdfFitMode::FitWidth,
@@ -696,10 +942,17 @@ impl PdfViewer {
         }
     }
 
+    fn bump_view_epoch(&mut self) -> u64 {
+        self.current_epoch = self.current_epoch.wrapping_add(1);
+        self.view_epoch.store(self.current_epoch, Ordering::Release);
+        self.current_epoch
+    }
+
     pub fn cancel_pending(&mut self) {
         let next = self.current_gen.wrapping_add(1);
         self.current_gen = next;
         self.active_gen.store(next, Ordering::Release);
+        self.bump_view_epoch();
         let _ = self.cmd_tx.send(PdfCommand::CloseDoc);
     }
 
@@ -707,12 +960,15 @@ impl PdfViewer {
         let gen_id = self.current_gen.wrapping_add(1);
         self.current_gen = gen_id;
         self.active_gen.store(gen_id, Ordering::Release);
+        let epoch = self.bump_view_epoch();
         self.current_path = path.clone();
         self.page_sizes.clear();
         self.outline.clear();
         self.page_textures.clear();
         self.page_lru.clear();
         self.in_flight_renders.clear();
+        self.page_patches.clear();
+        self.in_flight_patches.clear();
         self.thumb_textures.clear();
         self.thumb_lru.clear();
         self.in_flight_thumbs.clear();
@@ -737,12 +993,14 @@ impl PdfViewer {
         self.last_search_query.clear();
 
         let initial_w = if self.last_viewport_rect.width() > 200.0 {
-            ((self.last_viewport_rect.width() - 48.0) * ctx.pixels_per_point()).round() as u32
+            (((self.last_viewport_rect.width() - 48.0) * ctx.pixels_per_point()).round() as u32)
+                .clamp(640, MAX_BASE_SIDE)
         } else {
-            1400
+            1800
         };
         let _ = self.cmd_tx.send(PdfCommand::OpenDoc {
             gen_id,
+            epoch,
             path,
             initial_width_px: initial_w,
             color_mode: self.color_mode,
@@ -756,14 +1014,42 @@ impl PdfViewer {
         ctx.request_repaint();
     }
 
+    fn apply_rotation_delta(&mut self, delta_quarters: u8, ctx: &Context) {
+        // Capture current reading position (page + normalized vertical fraction inside that page)
+        // so rotating never jumps the user away from the page they are reading.
+        let anchor = if !self.page_sizes.is_empty() {
+            let p = self.current_page.min(self.page_sizes.len() - 1);
+            let top = self.page_top_y(p, self.zoom);
+            let (_, ph) = self.effective_page_size(p);
+            let page_h = (ph as f64 * self.zoom as f64).max(1.0);
+            let frac = ((self.scroll_y - top) / page_h).clamp(0.0, 1.0);
+            Some((p, frac))
+        } else {
+            None
+        };
+
+        self.rotation_quarters = (self.rotation_quarters + delta_quarters) % 4;
+        self.invalidate_rendered_caches(true, true, ctx);
+
+        if let Some((p, frac)) = anchor {
+            let new_top = self.page_top_y(p, self.target_zoom);
+            let (_, ph) = self.effective_page_size(p);
+            let new_h = (ph as f64 * self.target_zoom as f64).max(1.0);
+            let max_y = self.max_scroll_y(self.target_zoom);
+            let restored_y = (new_top + frac * new_h).clamp(0.0, max_y);
+            self.scroll_y = restored_y;
+            self.target_scroll_y = restored_y;
+            self.scroll_x = 0.0;
+            self.target_scroll_x = 0.0;
+        }
+    }
+
     pub fn rotate_cw(&mut self, ctx: &Context) {
-        self.rotation_quarters = (self.rotation_quarters + 1) % 4;
-        self.invalidate_rendered_caches(true, ctx);
+        self.apply_rotation_delta(1, ctx);
     }
 
     pub fn rotate_ccw(&mut self, ctx: &Context) {
-        self.rotation_quarters = (self.rotation_quarters + 3) % 4;
-        self.invalidate_rendered_caches(true, ctx);
+        self.apply_rotation_delta(3, ctx);
     }
 
     pub fn set_page_layout(&mut self, layout: PdfPageLayout, ctx: &Context) {
@@ -787,7 +1073,7 @@ impl PdfViewer {
     pub fn set_color_mode(&mut self, mode: PdfColorMode, ctx: &Context) {
         if self.color_mode != mode {
             self.color_mode = mode;
-            self.invalidate_rendered_caches(false, ctx);
+            self.invalidate_rendered_caches(false, false, ctx);
         }
     }
 
@@ -808,23 +1094,36 @@ impl PdfViewer {
         }
     }
 
-    fn spread_dimensions(&self, left: usize, right: Option<usize>, zoom: f32) -> (f32, f32) {
+    fn spread_dimensions(&self, left: usize, right: Option<usize>, zoom: f32) -> (f64, f64) {
+        let z = zoom as f64;
         let (lw, lh) = self.effective_page_size(left);
         if let Some(r) = right {
             let (rw, rh) = self.effective_page_size(r);
-            (lw * zoom + SPREAD_COL_GAP + rw * zoom, lh.max(rh) * zoom)
+            (
+                lw as f64 * z + SPREAD_COL_GAP as f64 + rw as f64 * z,
+                (lh.max(rh)) as f64 * z,
+            )
         } else {
-            (lw * zoom, lh * zoom)
+            (lw as f64 * z, lh as f64 * z)
         }
     }
 
-    fn invalidate_rendered_caches(&mut self, clear_text: bool, ctx: &Context) {
-        self.page_textures.clear();
-        self.page_lru.clear();
+    /// Cancel all queued stale renders/thumbnails via `view_epoch` (preventing worker backlog hangs).
+    /// When `keep_gpu_preview` is true (rotation), existing page textures remain temporarily as
+    /// zero-latency GPU-rotated previews until the crisp newly-rotated pages replace them.
+    fn invalidate_rendered_caches(&mut self, clear_text: bool, keep_gpu_preview: bool, ctx: &Context) {
+        self.bump_view_epoch();
+        self.last_view_invalidation = Instant::now();
         self.in_flight_renders.clear();
-        self.thumb_textures.clear();
-        self.thumb_lru.clear();
+        self.page_patches.clear();
+        self.in_flight_patches.clear();
         self.in_flight_thumbs.clear();
+        if !keep_gpu_preview {
+            self.page_textures.clear();
+            self.page_lru.clear();
+            self.thumb_textures.clear();
+            self.thumb_lru.clear();
+        }
         if clear_text {
             self.text_layers.clear();
             self.in_flight_text.clear();
@@ -871,16 +1170,16 @@ impl PdfViewer {
     pub fn zoom_by(&mut self, factor: f32, anchor: Option<Pos2>, ctx: &Context) {
         self.fit_mode = PdfFitMode::Custom;
         let old_target = self.target_zoom;
-        let new_target = (old_target * factor).clamp(0.3, 8.0);
+        let new_target = (old_target * factor).clamp(MIN_PDF_ZOOM, MAX_PDF_ZOOM);
         if (new_target - old_target).abs() < 1e-5 {
             return;
         }
-        let ratio = new_target / old_target;
+        let ratio = (new_target as f64) / (old_target as f64);
         let vp = self.last_viewport_rect;
         if vp.width() > 10.0 && vp.height() > 10.0 {
             let pt = anchor.unwrap_or(vp.center());
-            let rel_y = pt.y - vp.min.y;
-            let rel_x = pt.x - vp.center().x;
+            let rel_y = (pt.y - vp.min.y) as f64;
+            let rel_x = (pt.x - vp.center().x) as f64;
             self.target_scroll_y = ((self.target_scroll_y + rel_y) * ratio - rel_y).max(0.0);
             self.target_scroll_x = (self.target_scroll_x + rel_x) * ratio - rel_x;
         }
@@ -905,7 +1204,7 @@ impl PdfViewer {
 
     pub fn scroll_by_delta(&mut self, delta_y: f32, ctx: &Context) {
         let max_y = self.max_scroll_y(self.target_zoom);
-        self.target_scroll_y = (self.target_scroll_y + delta_y).clamp(0.0, max_y);
+        self.target_scroll_y = (self.target_scroll_y + delta_y as f64).clamp(0.0, max_y);
         ctx.request_repaint();
     }
 
@@ -1011,14 +1310,15 @@ impl PdfViewer {
             if let Some(ch) = layer.chars.get(hit.char_start) {
                 if ch.has_box {
                     let (_, ph) = self.effective_page_size(hit.page);
-                    y += ch.rect[1] * ph * self.target_zoom
-                        - (self.last_viewport_rect.height() * 0.35).max(80.0);
+                    y += ch.rect[1] as f64 * ph as f64 * self.target_zoom as f64
+                        - (self.last_viewport_rect.height() * 0.35).max(80.0) as f64;
                 }
             }
         } else if !self.in_flight_text.contains(&hit.page) {
             self.in_flight_text.insert(hit.page);
             let _ = self.cmd_tx.send(PdfCommand::ExtractText {
                 gen_id: self.current_gen,
+                epoch: self.current_epoch,
                 page_index: hit.page,
                 rotate: self.rotation_quarters,
             });
@@ -1055,14 +1355,16 @@ impl PdfViewer {
         };
 
         let z = match self.fit_mode {
-            PdfFitMode::FitWidth => ((avail_w - extra_gap).max(80.0) / eff_w.max(1.0)).clamp(0.25, 6.0),
+            PdfFitMode::FitWidth => {
+                ((avail_w - extra_gap).max(80.0) / eff_w.max(1.0)).clamp(MIN_PDF_ZOOM, 12.0)
+            }
             PdfFitMode::FitPage => ((avail_w - extra_gap).max(80.0) / eff_w.max(1.0))
                 .min(avail_h / eff_h.max(1.0))
-                .clamp(0.25, 6.0),
+                .clamp(MIN_PDF_ZOOM, 12.0),
             PdfFitMode::Custom => self.target_zoom,
         };
-        let old = self.zoom.max(0.01);
-        let ratio = z / old;
+        let old = self.zoom.max(0.01) as f64;
+        let ratio = (z as f64) / old;
         self.zoom = z;
         self.target_zoom = z;
         self.scroll_y = (self.scroll_y * ratio).max(0.0);
@@ -1071,29 +1373,38 @@ impl PdfViewer {
         self.target_scroll_x = 0.0;
     }
 
-    fn page_top_y(&self, page_index: usize, zoom: f32) -> f32 {
-        let mut y = PAGE_GAP;
+    fn page_top_y(&self, page_index: usize, zoom: f32) -> f64 {
+        let mut y = PAGE_GAP as f64;
         for (left, right) in self.spread_rows() {
             if left == page_index || right == Some(page_index) {
                 return y;
             }
             let (_, rh) = self.spread_dimensions(left, right, zoom);
-            y += rh + PAGE_GAP;
+            y += rh + PAGE_GAP as f64;
         }
         y
     }
 
-    fn total_doc_height(&self, zoom: f32) -> f32 {
-        let mut h = PAGE_GAP;
+    fn total_doc_height(&self, zoom: f32) -> f64 {
+        let mut h = PAGE_GAP as f64;
         for (left, right) in self.spread_rows() {
             let (_, rh) = self.spread_dimensions(left, right, zoom);
-            h += rh + PAGE_GAP;
+            h += rh + PAGE_GAP as f64;
         }
         h
     }
 
-    fn max_scroll_y(&self, zoom: f32) -> f32 {
-        (self.total_doc_height(zoom) - self.last_viewport_rect.height()).max(0.0)
+    fn max_scroll_y(&self, zoom: f32) -> f64 {
+        (self.total_doc_height(zoom) - self.last_viewport_rect.height() as f64).max(0.0)
+    }
+
+    fn max_scroll_x(&self, zoom: f32, viewport_w: f32) -> f64 {
+        let max_row_w = self
+            .spread_rows()
+            .iter()
+            .map(|&(l, r)| self.spread_dimensions(l, r, zoom).0)
+            .fold(0.0_f64, f64::max);
+        ((max_row_w + 48.0 - viewport_w as f64) * 0.5).max(0.0)
     }
 
     pub fn status_text(&self) -> String {
@@ -1132,6 +1443,8 @@ impl PdfViewer {
     pub fn poll(&mut self, ctx: &Context, dt: f32, search: &mut SearchState) -> (bool, bool) {
         let mut animating = false;
         let mut newly_readable = false;
+        let mut page_uploads = 0usize;
+        let mut thumb_uploads = 0usize;
 
         while let Ok(evt) = self.evt_rx.try_recv() {
             match evt {
@@ -1161,13 +1474,16 @@ impl PdfViewer {
                 }
                 PdfEvent::PageRendered {
                     gen_id,
+                    epoch,
                     page_index,
                     width,
                     height,
+                    rotate,
+                    color_mode,
                     rgba,
                     text_layer,
                 } => {
-                    if gen_id != self.current_gen {
+                    if gen_id != self.current_gen || epoch != self.current_epoch {
                         continue;
                     }
                     self.in_flight_renders.remove(&page_index);
@@ -1178,13 +1494,17 @@ impl PdfViewer {
                     let tex = ctx.load_texture(
                         format!("peekview_pdf_p{}", page_index),
                         ci,
-                        TextureOptions::LINEAR,
+                        crisp_mipmap_tex_options(),
                     );
                     self.insert_page_texture(
                         page_index,
                         CachedPageTex {
                             tex,
                             pixel_w: width,
+                            pixel_h: height,
+                            rendered_rot: rotate,
+                            rendered_color: color_mode,
+                            epoch,
                         },
                     );
                     if let Some(layer) = text_layer {
@@ -1195,16 +1515,71 @@ impl PdfViewer {
                         self.has_rendered_page = true;
                         newly_readable = true;
                     }
+                    page_uploads += 1;
                     ctx.request_repaint();
                 }
-                PdfEvent::ThumbRendered {
+                PdfEvent::PatchRendered {
                     gen_id,
+                    epoch,
+                    patch_id,
                     page_index,
+                    crop_norm,
                     width,
                     height,
                     rgba,
                 } => {
-                    if gen_id != self.current_gen {
+                    if gen_id != self.current_gen || epoch != self.current_epoch {
+                        continue;
+                    }
+                    if self
+                        .in_flight_patches
+                        .get(&page_index)
+                        .map(|r| r.patch_id <= patch_id)
+                        .unwrap_or(false)
+                    {
+                        self.in_flight_patches.remove(&page_index);
+                    }
+                    let is_newer = self
+                        .page_patches
+                        .get(&page_index)
+                        .map(|p| patch_id >= p.patch_id)
+                        .unwrap_or(true);
+                    if !is_newer {
+                        continue;
+                    }
+                    let ci = ColorImage::from_rgba_unmultiplied(
+                        [width as usize, height as usize],
+                        &rgba,
+                    );
+                    let tex = ctx.load_texture(
+                        format!("peekview_pdf_patch_{}", page_index),
+                        ci,
+                        TextureOptions::LINEAR,
+                    );
+                    self.page_patches.insert(
+                        page_index,
+                        ActivePdfPatch {
+                            patch_id,
+                            crop_norm,
+                            pixel_w: width,
+                            pixel_h: height,
+                            epoch,
+                            tex,
+                        },
+                    );
+                    page_uploads += 1;
+                    ctx.request_repaint();
+                }
+                PdfEvent::ThumbRendered {
+                    gen_id,
+                    epoch,
+                    page_index,
+                    width,
+                    height,
+                    rotate,
+                    rgba,
+                } => {
+                    if gen_id != self.current_gen || epoch != self.current_epoch {
                         continue;
                     }
                     self.in_flight_thumbs.remove(&page_index);
@@ -1215,17 +1590,19 @@ impl PdfViewer {
                     let tex = ctx.load_texture(
                         format!("peekview_pdf_thumb_{}", page_index),
                         ci,
-                        TextureOptions::LINEAR,
+                        crisp_mipmap_tex_options(),
                     );
-                    self.insert_thumb_texture(page_index, tex);
+                    self.insert_thumb_texture(page_index, tex, rotate, epoch);
+                    thumb_uploads += 1;
                     ctx.request_repaint();
                 }
                 PdfEvent::TextReady {
                     gen_id,
+                    epoch,
                     page_index,
                     text_layer,
                 } => {
-                    if gen_id == self.current_gen {
+                    if gen_id == self.current_gen && epoch == self.current_epoch {
                         self.in_flight_text.remove(&page_index);
                         self.text_layers.insert(page_index, text_layer);
                         ctx.request_repaint();
@@ -1252,26 +1629,34 @@ impl PdfViewer {
                     }
                 }
             }
+            if page_uploads >= MAX_TEX_UPLOADS_PER_FRAME
+                || thumb_uploads >= MAX_THUMB_UPLOADS_PER_FRAME
+            {
+                animating = true;
+                ctx.request_repaint();
+                break;
+            }
         }
 
         // Smooth zoom and scroll interpolation for 120 FPS responsive feel.
         let alpha = 1.0 - (-26.0 * dt).exp();
-        if (self.target_zoom - self.zoom).abs() > 5e-4 {
+        let alpha_f64 = alpha as f64;
+        if (self.target_zoom - self.zoom).abs() > 2e-4 * self.zoom.max(0.5) {
             self.zoom += (self.target_zoom - self.zoom) * alpha;
-            if (self.target_zoom - self.zoom).abs() < 1e-3 {
+            if (self.target_zoom - self.zoom).abs() < 6e-4 * self.target_zoom.max(0.5) {
                 self.zoom = self.target_zoom;
             }
             animating = true;
         }
         if (self.target_scroll_y - self.scroll_y).abs() > 0.35 {
-            self.scroll_y += (self.target_scroll_y - self.scroll_y) * alpha;
+            self.scroll_y += (self.target_scroll_y - self.scroll_y) * alpha_f64;
             if (self.target_scroll_y - self.scroll_y).abs() < 0.5 {
                 self.scroll_y = self.target_scroll_y;
             }
             animating = true;
         }
         if (self.target_scroll_x - self.scroll_x).abs() > 0.35 {
-            self.scroll_x += (self.target_scroll_x - self.scroll_x) * alpha;
+            self.scroll_x += (self.target_scroll_x - self.scroll_x) * alpha_f64;
             if (self.target_scroll_x - self.scroll_x).abs() < 0.5 {
                 self.scroll_x = self.target_scroll_x;
             }
@@ -1295,8 +1680,8 @@ impl PdfViewer {
         }
     }
 
-    fn insert_thumb_texture(&mut self, page_index: usize, tex: TextureHandle) {
-        self.thumb_textures.insert(page_index, tex);
+    fn insert_thumb_texture(&mut self, page_index: usize, tex: TextureHandle, rot: u8, epoch: u64) {
+        self.thumb_textures.insert(page_index, (tex, rot, epoch));
         self.thumb_lru.retain(|&p| p != page_index);
         self.thumb_lru.push_back(page_index);
         while self.thumb_lru.len() > MAX_CACHED_THUMBS {
@@ -1307,7 +1692,16 @@ impl PdfViewer {
     }
 
     fn request_thumb_if_needed(&mut self, page_index: usize) {
-        if self.thumb_textures.contains_key(&page_index)
+        // After a rotation/theme change, let the primary visible page render first before thumbnails!
+        if self.last_view_invalidation.elapsed() < Duration::from_millis(120) {
+            return;
+        }
+        let has_current_thumb = self
+            .thumb_textures
+            .get(&page_index)
+            .map(|(_, _, ep)| *ep == self.current_epoch)
+            .unwrap_or(false);
+        if has_current_thumb
             || self.in_flight_thumbs.contains(&page_index)
             || page_index >= self.page_sizes.len()
         {
@@ -1319,6 +1713,7 @@ impl PdfViewer {
         self.in_flight_thumbs.insert(page_index);
         let _ = self.thumb_tx.send(ThumbCommand {
             gen_id: self.current_gen,
+            epoch: self.current_epoch,
             page_index,
             width: tw,
             height: th,
@@ -1327,24 +1722,51 @@ impl PdfViewer {
         });
     }
 
-    fn request_page_if_needed(&mut self, page_index: usize, disp_w: f32, disp_h: f32, ppp: f32) {
+    fn is_zoom_animating(&self) -> bool {
+        (self.target_zoom - self.zoom).abs() > 2e-4 * self.zoom.max(0.5)
+    }
+
+    fn request_page_if_needed(
+        &mut self,
+        page_index: usize,
+        disp_w: f32,
+        disp_h: f32,
+        ppp: f32,
+        is_prefetch: bool,
+    ) {
+        // Don't waste worker time on offscreen prefetch pages right after a rotation click!
+        if is_prefetch && self.last_view_invalidation.elapsed() < Duration::from_millis(140) {
+            return;
+        }
         let mut req_w = (disp_w * ppp).round().max(64.0);
         let mut req_h = (disp_h * ppp).round().max(64.0);
         let max_dim = req_w.max(req_h);
-        if max_dim > MAX_RENDER_SIDE as f32 {
-            let s = MAX_RENDER_SIDE as f32 / max_dim;
+        if max_dim > MAX_BASE_SIDE as f32 {
+            let s = MAX_BASE_SIDE as f32 / max_dim;
             req_w *= s;
             req_h *= s;
         }
-        let target_w = (req_w.round() as u32).clamp(64, MAX_RENDER_SIDE);
-        let target_h = (req_h.round() as u32).clamp(64, MAX_RENDER_SIDE);
+        let target_w = (req_w.round() as u32).clamp(64, MAX_BASE_SIDE);
+        let target_h = (req_h.round() as u32).clamp(64, MAX_BASE_SIDE);
 
         let needs_render = match self.page_textures.get(&page_index) {
             None => true,
             Some(cached) => {
-                let ratio = (target_w as f32 / cached.pixel_w.max(1) as f32)
-                    .max(cached.pixel_w as f32 / target_w.max(1) as f32);
-                ratio > 1.15 && self.last_zoom_change.elapsed() >= Duration::from_millis(75)
+                if cached.epoch != self.current_epoch
+                    || cached.rendered_rot != self.rotation_quarters
+                    || cached.rendered_color != self.color_mode
+                {
+                    true
+                } else {
+                    // Tight 2% threshold ensures exact 1:1 physical-pixel crispness on HiDPI screens!
+                    let ratio_w = (target_w as f32 / cached.pixel_w.max(1) as f32)
+                        .max(cached.pixel_w as f32 / target_w.max(1) as f32);
+                    let ratio_h = (target_h as f32 / cached.pixel_h.max(1) as f32)
+                        .max(cached.pixel_h as f32 / target_h.max(1) as f32);
+                    ratio_w.max(ratio_h) > 1.02
+                        && !self.is_zoom_animating()
+                        && self.last_zoom_change.elapsed() >= Duration::from_millis(45)
+                }
             }
         };
 
@@ -1355,6 +1777,7 @@ impl PdfViewer {
                 self.in_flight_text.insert(page_index);
                 let _ = self.cmd_tx.send(PdfCommand::ExtractText {
                     gen_id: self.current_gen,
+                    epoch: self.current_epoch,
                     page_index,
                     rotate: self.rotation_quarters,
                 });
@@ -1362,8 +1785,11 @@ impl PdfViewer {
             return;
         }
 
-        if let Some(&(fw, fh)) = self.in_flight_renders.get(&page_index) {
-            if fw.abs_diff(target_w) <= 8 && fh.abs_diff(target_h) <= 8 {
+        if let Some(&(fw, fh, fep)) = self.in_flight_renders.get(&page_index) {
+            if fep == self.current_epoch
+                && fw.abs_diff(target_w) <= 6
+                && fh.abs_diff(target_h) <= 6
+            {
                 return;
             }
         }
@@ -1373,15 +1799,152 @@ impl PdfViewer {
             self.in_flight_text.insert(page_index);
         }
         self.in_flight_renders
-            .insert(page_index, (target_w, target_h));
+            .insert(page_index, (target_w, target_h, self.current_epoch));
         let _ = self.cmd_tx.send(PdfCommand::RenderPage {
             gen_id: self.current_gen,
+            epoch: self.current_epoch,
             page_index,
             width: target_w,
             height: target_h,
             rotate: self.rotation_quarters,
             color_mode: self.color_mode,
             need_text,
+        });
+    }
+
+    /// Request a crisp 1:1 physical-pixel vector crop patch whenever a visible page is zoomed
+    /// beyond its base texture resolution (enabling razor-sharp "infinite" zoom up to 10,000%!).
+    fn request_patch_if_needed(
+        &mut self,
+        page_index: usize,
+        page_rect: Rect,
+        viewport: Rect,
+        ppp: f32,
+        ctx: &Context,
+    ) {
+        let desired_full_w = page_rect.width() * ppp;
+        let desired_full_h = page_rect.height() * ppp;
+        let base_w = self
+            .page_textures
+            .get(&page_index)
+            .filter(|c| c.epoch == self.current_epoch)
+            .map(|c| c.pixel_w as f32)
+            .unwrap_or(0.0);
+        let base_h = self
+            .page_textures
+            .get(&page_index)
+            .filter(|c| c.epoch == self.current_epoch)
+            .map(|c| c.pixel_h as f32)
+            .unwrap_or(0.0);
+
+        // Only need a high-res crop patch when zoomed past the base page texture resolution.
+        if desired_full_w <= (MAX_BASE_SIDE as f32) * 1.03
+            && desired_full_h <= (MAX_BASE_SIDE as f32) * 1.03
+            && (base_w == 0.0 || (desired_full_w <= base_w * 1.04 && desired_full_h <= base_h * 1.04))
+        {
+            self.page_patches.remove(&page_index);
+            self.in_flight_patches.remove(&page_index);
+            return;
+        }
+
+        let vis = page_rect.intersect(viewport);
+        if vis.width() < 4.0 || vis.height() < 4.0 || page_rect.width() < 1.0 || page_rect.height() < 1.0 {
+            return;
+        }
+
+        let vu0 = ((vis.min.x - page_rect.min.x) / page_rect.width()).clamp(0.0, 1.0);
+        let vv0 = ((vis.min.y - page_rect.min.y) / page_rect.height()).clamp(0.0, 1.0);
+        let vu1 = ((vis.max.x - page_rect.min.x) / page_rect.width()).clamp(vu0 + 1e-6, 1.0);
+        let vv1 = ((vis.max.y - page_rect.min.y) / page_rect.height()).clamp(vv0 + 1e-6, 1.0);
+
+        // 12% overscan margin around visible crop so small pans stay instant without immediate re-renders.
+        let pad_u = (vu1 - vu0) * 0.12;
+        let pad_v = (vv1 - vv0) * 0.12;
+        let ru0 = (vu0 - pad_u).max(0.0);
+        let rv0 = (vv0 - pad_v).max(0.0);
+        let ru1 = (vu1 + pad_u).min(1.0);
+        let rv1 = (vv1 + pad_v).min(1.0);
+
+        let mut pw_f = ((ru1 - ru0) * desired_full_w).round().max(32.0);
+        let mut ph_f = ((rv1 - rv0) * desired_full_h).round().max(32.0);
+        let max_side = pw_f.max(ph_f);
+        if max_side > MAX_PATCH_SIDE as f32 {
+            let s = MAX_PATCH_SIDE as f32 / max_side;
+            pw_f *= s;
+            ph_f *= s;
+        }
+        let target_w = (pw_f.round() as u32).clamp(32, MAX_PATCH_SIDE);
+        let target_h = (ph_f.round() as u32).clamp(32, MAX_PATCH_SIDE);
+        let target_dx = target_w as f32 / (ru1 - ru0).max(1e-6);
+        let target_dy = target_h as f32 / (rv1 - rv0).max(1e-6);
+
+        let is_stale = |crop: [f32; 4], pw: u32, ph: u32, ep: u64| -> bool {
+            if ep != self.current_epoch {
+                return true;
+            }
+            let eps_u = (vu1 - vu0) * 0.002;
+            let eps_v = (vv1 - vv0) * 0.002;
+            let covers = crop[0] <= vu0 + eps_u
+                && crop[1] <= vv0 + eps_v
+                && crop[2] >= vu1 - eps_u
+                && crop[3] >= vv1 - eps_v;
+            if !covers {
+                return true;
+            }
+            let cdx = pw as f32 / (crop[2] - crop[0]).max(1e-6);
+            let cdy = ph as f32 / (crop[3] - crop[1]).max(1e-6);
+            let rx = (target_dx / cdx.max(1e-3)).max(cdx / target_dx.max(1e-3));
+            let ry = (target_dy / cdy.max(1e-3)).max(cdy / target_dy.max(1e-3));
+            rx > 1.05 || ry > 1.05
+        };
+
+        let patch_stale = match self.page_patches.get(&page_index) {
+            None => true,
+            Some(p) => is_stale(p.crop_norm, p.pixel_w, p.pixel_h, p.epoch),
+        };
+        if !patch_stale {
+            return;
+        }
+
+        if let Some(req) = self.in_flight_patches.get(&page_index) {
+            if !is_stale(req.crop_norm, req.pixel_w, req.pixel_h, req.epoch) {
+                return;
+            }
+        }
+
+        let settled = !self.is_zoom_animating()
+            && self.last_zoom_change.elapsed() >= Duration::from_millis(40);
+        let periodic = self.last_patch_dispatch.elapsed() >= Duration::from_millis(140);
+        if !(settled || periodic) {
+            ctx.request_repaint_after(Duration::from_millis(45));
+            return;
+        }
+
+        self.last_patch_dispatch = Instant::now();
+        self.patch_seq = self.patch_seq.wrapping_add(1);
+        let patch_id = self.patch_seq;
+        self.active_patch_id.store(patch_id, Ordering::Release);
+        let crop_norm = [ru0, rv0, ru1, rv1];
+        self.in_flight_patches.insert(
+            page_index,
+            RequestedPdfPatch {
+                patch_id,
+                crop_norm,
+                pixel_w: target_w,
+                pixel_h: target_h,
+                epoch: self.current_epoch,
+            },
+        );
+        let _ = self.cmd_tx.send(PdfCommand::RenderPatch {
+            gen_id: self.current_gen,
+            epoch: self.current_epoch,
+            patch_id,
+            page_index,
+            crop_norm,
+            width: target_w,
+            height: target_h,
+            rotate: self.rotation_quarters,
+            color_mode: self.color_mode,
         });
     }
 
@@ -1534,19 +2097,19 @@ impl PdfViewer {
                                 );
                                 painter.rect_filled(thumb_rect, 2.0, card_bg);
 
-                                if let Some(tex) = self.thumb_textures.get(&p) {
-                                    painter.image(
+                                if let Some((tex, rot, _ep)) = self.thumb_textures.get(&p) {
+                                    paint_page_tex_with_rot(
+                                        &painter,
                                         tex.id(),
                                         thumb_rect,
-                                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                        Color32::WHITE,
+                                        (self.rotation_quarters + 4 - *rot) % 4,
                                     );
                                 } else if let Some(main_cached) = self.page_textures.get(&p) {
-                                    painter.image(
+                                    paint_page_tex_with_rot(
+                                        &painter,
                                         main_cached.tex.id(),
                                         thumb_rect,
-                                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                        Color32::WHITE,
+                                        (self.rotation_quarters + 4 - main_cached.rendered_rot) % 4,
                                     );
                                 } else {
                                     painter.text(
@@ -1798,14 +2361,14 @@ impl PdfViewer {
                 animating = true;
             }
             if wheel.horiz_delta.abs() > 0.1 {
-                self.target_scroll_x -= wheel.horiz_delta * 1.35;
+                self.target_scroll_x -= (wheel.horiz_delta * 1.35) as f64;
                 animating = true;
                 ctx.request_repaint();
             }
             if wheel.vert_delta.abs() > 0.1 {
                 let max_y = self.max_scroll_y(self.target_zoom);
                 self.target_scroll_y =
-                    (self.target_scroll_y - wheel.vert_delta * 1.35).clamp(0.0, max_y);
+                    (self.target_scroll_y - (wheel.vert_delta * 1.35) as f64).clamp(0.0, max_y);
                 animating = true;
                 ctx.request_repaint();
             }
@@ -1817,8 +2380,8 @@ impl PdfViewer {
             {
                 let max_y = self.max_scroll_y(self.target_zoom);
                 self.target_scroll_y =
-                    (self.target_scroll_y - scroll_delta.y * 1.15).clamp(0.0, max_y);
-                self.target_scroll_x -= scroll_delta.x * 1.1;
+                    (self.target_scroll_y - (scroll_delta.y * 1.15) as f64).clamp(0.0, max_y);
+                self.target_scroll_x -= (scroll_delta.x * 1.1) as f64;
                 animating = true;
                 ctx.request_repaint();
             }
@@ -1826,59 +2389,65 @@ impl PdfViewer {
 
         let spreads = self.spread_rows();
         let total_h = self.total_doc_height(self.zoom);
-        let max_y = (total_h - rect.height()).max(0.0);
+        let max_y = (total_h - rect.height() as f64).max(0.0);
         self.scroll_y = self.scroll_y.clamp(0.0, max_y);
         self.target_scroll_y = self.target_scroll_y.clamp(0.0, self.max_scroll_y(self.target_zoom));
 
-        let max_row_w = spreads
-            .iter()
-            .map(|&(l, r)| self.spread_dimensions(l, r, self.zoom).0)
-            .fold(0.0_f32, f32::max);
-        let max_x_pan = ((max_row_w + 48.0 - rect.width()) * 0.5).max(0.0);
+        let max_x_pan = self.max_scroll_x(self.zoom, rect.width());
+        let target_max_x_pan = self.max_scroll_x(self.target_zoom, rect.width());
         self.scroll_x = self.scroll_x.clamp(-max_x_pan, max_x_pan);
-        self.target_scroll_x = self.target_scroll_x.clamp(-max_x_pan, max_x_pan);
+        self.target_scroll_x = self.target_scroll_x.clamp(-target_max_x_pan, target_max_x_pan);
 
-        // Compute visible pages (both SinglePage and TwoPageSpread!) and their exact screen rects.
+        // Compute visible pages (both SinglePage and TwoPageSpread!) using f64 doc coords
+        // so positioning stays sub-pixel accurate even at 10,000% zoom on huge multi-page PDFs.
         let mut visible_pages: Vec<(usize, Rect)> = Vec::new();
-        let mut y_cursor = PAGE_GAP;
+        let mut y_cursor = PAGE_GAP as f64;
         let view_top = self.scroll_y;
-        let view_bottom = self.scroll_y + rect.height();
-        let view_mid = self.scroll_y + rect.height() * 0.35;
+        let view_bottom = self.scroll_y + rect.height() as f64;
+        let view_mid = self.scroll_y + rect.height() as f64 * 0.35;
         let mut detected_current_page = self.current_page.min(self.page_sizes.len() - 1);
+        let z64 = self.zoom as f64;
 
         for (left, right) in spreads {
             let (row_w, row_h) = self.spread_dimensions(left, right, self.zoom);
             let top = y_cursor;
             let bottom = y_cursor + row_h;
 
-            if view_mid >= top - PAGE_GAP * 0.5 && view_mid <= bottom + PAGE_GAP * 0.5 {
+            if view_mid >= top - PAGE_GAP as f64 * 0.5 && view_mid <= bottom + PAGE_GAP as f64 * 0.5
+            {
                 detected_current_page = left;
             }
 
             if bottom >= view_top - 40.0 && top <= view_bottom + 40.0 {
-                let row_x = rect.center().x - row_w * 0.5 - self.scroll_x;
+                let row_x = rect.center().x as f64 - row_w * 0.5 - self.scroll_x;
                 let (lw, lh) = self.effective_page_size(left);
-                let l_disp_w = lw * self.zoom;
-                let l_disp_h = lh * self.zoom;
-                let l_y = rect.min.y + top + (row_h - l_disp_h) * 0.5 - self.scroll_y;
+                let l_disp_w = lw as f64 * z64;
+                let l_disp_h = lh as f64 * z64;
+                let l_y = rect.min.y as f64 + top + (row_h - l_disp_h) * 0.5 - self.scroll_y;
                 visible_pages.push((
                     left,
-                    Rect::from_min_size(Pos2::new(row_x, l_y), Vec2::new(l_disp_w, l_disp_h)),
+                    Rect::from_min_size(
+                        Pos2::new(row_x as f32, l_y as f32),
+                        Vec2::new(l_disp_w as f32, l_disp_h as f32),
+                    ),
                 ));
 
                 if let Some(r_idx) = right {
                     let (rw, rh) = self.effective_page_size(r_idx);
-                    let r_disp_w = rw * self.zoom;
-                    let r_disp_h = rh * self.zoom;
-                    let r_x = row_x + l_disp_w + SPREAD_COL_GAP;
-                    let r_y = rect.min.y + top + (row_h - r_disp_h) * 0.5 - self.scroll_y;
+                    let r_disp_w = rw as f64 * z64;
+                    let r_disp_h = rh as f64 * z64;
+                    let r_x = row_x + l_disp_w + SPREAD_COL_GAP as f64;
+                    let r_y = rect.min.y as f64 + top + (row_h - r_disp_h) * 0.5 - self.scroll_y;
                     visible_pages.push((
                         r_idx,
-                        Rect::from_min_size(Pos2::new(r_x, r_y), Vec2::new(r_disp_w, r_disp_h)),
+                        Rect::from_min_size(
+                            Pos2::new(r_x as f32, r_y as f32),
+                            Vec2::new(r_disp_w as f32, r_disp_h as f32),
+                        ),
                     ));
                 }
             }
-            y_cursor = bottom + PAGE_GAP;
+            y_cursor = bottom + PAGE_GAP as f64;
         }
 
         if detected_current_page != self.current_page {
@@ -1891,26 +2460,43 @@ impl PdfViewer {
 
         self.last_visible_pages = visible_pages.clone();
 
-        // Request renders for visible pages + prefetch next spread (2 pages ahead) and previous page.
+        // Request renders for visible pages + crisp vector zoom patches + bounded neighbor prefetch.
         let ppp = ctx.pixels_per_point();
+        let vis_set: HashSet<usize> = visible_pages.iter().map(|(i, _)| *i).collect();
+        self.page_patches.retain(|p, _| vis_set.contains(p));
+        self.in_flight_patches.retain(|p, _| vis_set.contains(p));
+
         let first_vis = visible_pages.first().map(|(i, _)| *i);
         let last_vis = visible_pages.last().map(|(i, _)| *i);
         for &(idx, page_rect) in &visible_pages {
-            self.request_page_if_needed(idx, page_rect.width(), page_rect.height(), ppp);
+            self.request_page_if_needed(idx, page_rect.width(), page_rect.height(), ppp, false);
+            self.request_patch_if_needed(idx, page_rect, rect, ppp, &ctx);
         }
         if let Some(last) = last_vis {
             let ahead = if self.page_layout == PdfPageLayout::TwoPageSpread { 2 } else { 1 };
             for off in 1..=ahead {
                 if last + off < self.page_sizes.len() {
                     let (pw, ph) = self.effective_page_size(last + off);
-                    self.request_page_if_needed(last + off, pw * self.zoom, ph * self.zoom, ppp);
+                    self.request_page_if_needed(
+                        last + off,
+                        pw * self.zoom,
+                        ph * self.zoom,
+                        ppp,
+                        true,
+                    );
                 }
             }
         }
         if let Some(first) = first_vis {
             if first > 0 {
                 let (pw, ph) = self.effective_page_size(first - 1);
-                self.request_page_if_needed(first - 1, pw * self.zoom, ph * self.zoom, ppp);
+                self.request_page_if_needed(
+                    first - 1,
+                    pw * self.zoom,
+                    ph * self.zoom,
+                    ppp,
+                    true,
+                );
             }
         }
 
@@ -1920,9 +2506,9 @@ impl PdfViewer {
         if middle_drag || (space_down && response.dragged_by(egui::PointerButton::Primary)) {
             self.is_panning = true;
             let delta = response.drag_delta();
-            self.scroll_y = (self.scroll_y - delta.y).clamp(0.0, max_y);
+            self.scroll_y = (self.scroll_y - delta.y as f64).clamp(0.0, max_y);
             self.target_scroll_y = self.scroll_y;
-            self.scroll_x = (self.scroll_x - delta.x).clamp(-max_x_pan, max_x_pan);
+            self.scroll_x = (self.scroll_x - delta.x as f64).clamp(-max_x_pan, max_x_pan);
             self.target_scroll_x = self.scroll_x;
             ui.set_cursor_icon(CursorIcon::Grabbing);
             animating = true;
@@ -1963,37 +2549,84 @@ impl PdfViewer {
         let sel_range = self.normalized_selection();
 
         for &(idx, page_rect) in &visible_pages {
+            let snapped_rect = snap_rect_to_pixels(page_rect, ppp);
             // Layered editorial paper shadow for realistic depth on the studio stage
             painter.rect_filled(
-                page_rect.translate(Vec2::new(0.0, 5.0)).expand(2.5),
+                snapped_rect.translate(Vec2::new(0.0, 5.0)).expand(2.5),
                 4.0,
                 shadow_soft,
             );
             painter.rect_filled(
-                page_rect.translate(Vec2::new(0.0, 1.5)).expand(0.5),
+                snapped_rect.translate(Vec2::new(0.0, 1.5)).expand(0.5),
                 2.0,
                 shadow_tight,
             );
-            painter.rect_filled(page_rect, 2.0, sheet_bg);
+            painter.rect_filled(snapped_rect, 2.0, sheet_bg);
 
-            if let Some(cached) = self.page_textures.get(&idx) {
-                painter.image(
-                    cached.tex.id(),
-                    page_rect,
-                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                    Color32::WHITE,
-                );
-            } else {
-                painter.text(
-                    page_rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    format!("正在渲染第 {} 页...", idx + 1),
-                    FontId::proportional(13.0),
-                    pal.muted,
-                );
+            let vis_page = snapped_rect.intersect(rect);
+            let patch_covers_vis = self
+                .page_patches
+                .get(&idx)
+                .filter(|p| p.epoch == self.current_epoch)
+                .map(|p| {
+                    let [u0, v0, u1, v1] = p.crop_norm;
+                    let pr = Rect::from_min_max(
+                        Pos2::new(
+                            page_rect.min.x + u0 * page_rect.width(),
+                            page_rect.min.y + v0 * page_rect.height(),
+                        ),
+                        Pos2::new(
+                            page_rect.min.x + u1 * page_rect.width(),
+                            page_rect.min.y + v1 * page_rect.height(),
+                        ),
+                    );
+                    pr.min.x <= vis_page.min.x + 1.0
+                        && pr.min.y <= vis_page.min.y + 1.0
+                        && pr.max.x >= vis_page.max.x - 1.0
+                        && pr.max.y >= vis_page.max.y - 1.0
+                })
+                .unwrap_or(false);
+
+            if !patch_covers_vis {
+                if let Some(cached) = self.page_textures.get(&idx) {
+                    let delta_rot = (self.rotation_quarters + 4 - cached.rendered_rot) % 4;
+                    paint_page_tex_with_rot(&painter, cached.tex.id(), snapped_rect, delta_rot);
+                } else {
+                    painter.text(
+                        snapped_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        format!("正在渲染第 {} 页...", idx + 1),
+                        FontId::proportional(13.0),
+                        pal.muted,
+                    );
+                }
             }
+
+            // Overlay crisp 1:1 physical-pixel vector crop patch when zoomed past base resolution!
+            if let Some(patch) = self.page_patches.get(&idx) {
+                if patch.epoch == self.current_epoch {
+                    let [u0, v0, u1, v1] = patch.crop_norm;
+                    let pr = Rect::from_min_max(
+                        Pos2::new(
+                            page_rect.min.x + u0 * page_rect.width(),
+                            page_rect.min.y + v0 * page_rect.height(),
+                        ),
+                        Pos2::new(
+                            page_rect.min.x + u1 * page_rect.width(),
+                            page_rect.min.y + v1 * page_rect.height(),
+                        ),
+                    );
+                    painter.image(
+                        patch.tex.id(),
+                        snap_rect_to_pixels(pr, ppp),
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                }
+            }
+
             painter.rect_stroke(
-                page_rect,
+                snapped_rect,
                 2.0,
                 sheet_border,
                 egui::StrokeKind::Outside,
@@ -2063,9 +2696,9 @@ impl PdfViewer {
                 Pos2::new(rect.max.x - track_w - 2.0, rect.min.y + 4.0),
                 Pos2::new(rect.max.x - 2.0, rect.max.y - 4.0),
             );
-            let thumb_h =
-                ((rect.height() / total_h) * track_rect.height()).clamp(28.0, track_rect.height());
-            let frac = (self.scroll_y / max_y).clamp(0.0, 1.0);
+            let thumb_h = ((rect.height() as f64 / total_h.max(1.0)) as f32 * track_rect.height())
+                .clamp(28.0, track_rect.height());
+            let frac = (self.scroll_y / max_y).clamp(0.0, 1.0) as f32;
             let thumb_y = track_rect.min.y + frac * (track_rect.height() - thumb_h);
             let thumb_rect = Rect::from_min_size(
                 Pos2::new(track_rect.min.x + 1.0, thumb_y),
@@ -2078,7 +2711,7 @@ impl PdfViewer {
                 if let Some(pos) = sb_resp.interact_pointer_pos() {
                     let f = ((pos.y - track_rect.min.y - thumb_h * 0.5)
                         / (track_rect.height() - thumb_h).max(1.0))
-                    .clamp(0.0, 1.0);
+                    .clamp(0.0, 1.0) as f64;
                     self.scroll_y = f * max_y;
                     self.target_scroll_y = self.scroll_y;
                     animating = true;
@@ -2100,8 +2733,10 @@ impl PdfViewer {
             painter.rect_filled(thumb_rect, 4.0, thumb_col);
         }
 
-        if self.last_zoom_change.elapsed() < Duration::from_millis(90) {
-            ctx.request_repaint_after(Duration::from_millis(80));
+        if self.last_zoom_change.elapsed() < Duration::from_millis(80)
+            || self.last_view_invalidation.elapsed() < Duration::from_millis(160)
+        {
+            ctx.request_repaint_after(Duration::from_millis(50));
         }
 
         animating
@@ -2623,6 +3258,62 @@ fn join_visual_lines(lines: &[&VisualLine]) -> String {
     out
 }
 
+/// Paint a PDF page texture into `rect`, rotating its UVs by `delta_rot` quarters CW
+/// so rotating a page produces an instant 0 ms GPU preview with zero white flash!
+fn paint_page_tex_with_rot(
+    painter: &egui::Painter,
+    tex_id: egui::TextureId,
+    rect: Rect,
+    delta_rot: u8,
+) {
+    let r = delta_rot % 4;
+    if r == 0 {
+        painter.image(
+            tex_id,
+            rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        return;
+    }
+    let uvs = match r {
+        1 => [
+            Pos2::new(0.0, 1.0),
+            Pos2::new(0.0, 0.0),
+            Pos2::new(1.0, 0.0),
+            Pos2::new(1.0, 1.0),
+        ],
+        2 => [
+            Pos2::new(1.0, 1.0),
+            Pos2::new(0.0, 1.0),
+            Pos2::new(0.0, 0.0),
+            Pos2::new(1.0, 0.0),
+        ],
+        _ => [
+            Pos2::new(1.0, 0.0),
+            Pos2::new(1.0, 1.0),
+            Pos2::new(0.0, 1.0),
+            Pos2::new(0.0, 0.0),
+        ],
+    };
+    let positions = [
+        rect.left_top(),
+        rect.right_top(),
+        rect.right_bottom(),
+        rect.left_bottom(),
+    ];
+    let mut mesh = egui::Mesh::with_texture(tex_id);
+    for i in 0..4 {
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: positions[i],
+            uv: uvs[i],
+            color: Color32::WHITE,
+        });
+    }
+    mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+    painter.add(egui::Shape::mesh(mesh));
+}
+
 fn norm_to_screen(r: [f32; 4], page_rect: Rect) -> Rect {
     Rect::from_min_max(
         Pos2::new(
@@ -2888,7 +3579,7 @@ mod tests {
         if !pdf_path.exists() {
             return;
         }
-        let lib = Arc::new(PdfiumLib::load().expect("load pdfium.dll"));
+        let lib = PdfiumLib::global().expect("load pdfium.dll");
         let doc = lib.open_document(&pdf_path).expect("open bilingual 20p PDF");
         assert_eq!(doc.page_count(), 20);
 
@@ -2980,5 +3671,76 @@ mod tests {
             "Paragraph bled into next paragraph: {para_text}"
         );
         assert!(para_rects.len() >= 2, "Expected multi-line paragraph highlight rects");
+    }
+
+    #[test]
+    fn pdf_extreme_zoom_crop_and_multithread_rotation_safety() {
+        let pdf_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("test_assets/paper_bilingual_20p.pdf");
+        if !pdf_path.exists() {
+            return;
+        }
+        let lib = PdfiumLib::global().expect("load global pdfium");
+        let doc = lib.open_document(&pdf_path).expect("open bilingual PDF");
+
+        // Locate a known glyph ("单") on page 0 at each rotation 0/1/2/3 and verify
+        // extreme vector crop rendering (equivalent to ~2,000% and ~10,000% zoom!) produces crisp ink.
+        for rot in 0..4u8 {
+            let layer = doc.extract_page_text(0, rot).expect("extract text");
+            let glyph = layer
+                .chars
+                .iter()
+                .find(|c| c.ch == '单' && c.has_box)
+                .expect("find glyph 单");
+            let cx = (glyph.rect[0] + glyph.rect[2]) * 0.5;
+            let cy = (glyph.rect[1] + glyph.rect[3]) * 0.5;
+
+            for span in [0.06_f32, 0.012_f32] {
+                let crop = [
+                    (cx - span * 0.5).clamp(0.0, 0.99),
+                    (cy - span * 0.5).clamp(0.0, 0.99),
+                    (cx + span * 0.5).clamp(0.01, 1.0),
+                    (cy + span * 0.5).clamp(0.01, 1.0),
+                ];
+                let rgba = doc
+                    .render_page_crop_rgba(0, crop, 320, 320, rot, PdfColorMode::Normal)
+                    .expect("render extreme zoomed PDF crop");
+                let dark_px = rgba
+                    .chunks_exact(4)
+                    .filter(|px| px[0] < 160 && px[1] < 160 && px[2] < 160)
+                    .count();
+                let light_px = rgba
+                    .chunks_exact(4)
+                    .filter(|px| px[0] > 235 && px[1] > 235 && px[2] > 235)
+                    .count();
+                assert!(
+                    dark_px > 500 && light_px > 500,
+                    "Expected crisp zoomed glyph ink + paper at rot={rot} span={span}, got dark={dark_px}, light={light_px}"
+                );
+            }
+        }
+
+        // Stress-test multi-tab concurrent PDFium open + rotate + render + drop across 3 threads!
+        let handles: Vec<_> = (0..3)
+            .map(|tid| {
+                let p = pdf_path.clone();
+                std::thread::spawn(move || {
+                    let lib = PdfiumLib::global().expect("global pdfium in worker");
+                    let d = lib.open_document(&p).expect("open doc in worker");
+                    for step in 0..8u8 {
+                        let rot = (step + tid) % 4;
+                        let page = (step as usize) % d.page_count();
+                        let rgba = d
+                            .render_page_rgba(page, 400, 520, rot, PdfColorMode::Normal)
+                            .expect("concurrent render");
+                        assert_eq!(rgba.len(), 400 * 520 * 4);
+                        let _ = d.extract_page_text(page, rot).expect("concurrent text");
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("worker thread completed without panic or hang");
+        }
     }
 }
