@@ -1,6 +1,6 @@
 [package]
 name = "peekview"
-version = "0.2.0"
+version.workspace = true
 edition = "2024"
 license = "MIT"
 readme = "README.md"
@@ -126,3 +126,6 @@ opt-level = 3
 members = ["thumbnails"]
 default-members = [".", "thumbnails"]
 resolver = "3"
+
+[workspace.package]
+version = "0.3.0"

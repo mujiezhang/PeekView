@@ -1,7 +1,7 @@
 ﻿# Package a portable, ready-to-run Windows x64 ZIP archive for GitHub Releases.
 
 param(
-    [string]$Version = "v0.2.0",
+    [string]$Version,
     [switch]$SkipBuild,
     [switch]$LocalPreview
 )
@@ -9,6 +9,17 @@ param(
 $ErrorActionPreference = "Stop"
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 Set-Location $repoRoot
+
+# Derive release names from Cargo so a stale tag cannot publish a different build.
+$metadata = cargo metadata --locked --no-deps --format-version 1
+if ($LASTEXITCODE -ne 0) { throw '无法读取 Cargo 工作区版本。' }
+$viewer = ($metadata | ConvertFrom-Json).packages | Where-Object { $_.name -eq 'peekview' }
+if (-not $viewer.version) { throw '未找到 PeekView 版本号。' }
+$expected = "v$($viewer.version)"
+if (-not $Version) { $Version = $expected }
+if ($Version -cne $expected -and -not ($LocalPreview -and $Version -cmatch ('^' + [regex]::Escape($expected) + '-[A-Za-z0-9.-]+$'))) {
+    throw "版本标签 $Version 与 Cargo 工作区版本 $expected 不一致。"
+}
 
 if (-not $SkipBuild) {
     Write-Host "正在编译 Release 版本..." -ForegroundColor Cyan
@@ -22,6 +33,9 @@ if (-not (Test-Path $thumbnailPath)) { throw '缺少缩略图组件，请运行 
 $dllPath = Join-Path $repoRoot "third_party\pdfium\bin\pdfium.dll"
 if (-not (Test-Path $exePath)) { throw "未找到 peekview.exe，请先运行 cargo build --release" }
 if (-not (Test-Path $dllPath)) { throw "未找到 pdfium.dll ($dllPath)" }
+
+$compiledVersion = (Get-Item -LiteralPath $exePath).VersionInfo.ProductVersion
+if ($compiledVersion -ne $viewer.version) { throw "程序版本 $compiledVersion 与 $expected 不一致，请重新编译并检查 Windows 资源编译器。" }
 
 $outDir = Join-Path $repoRoot "release"
 $stageDir = Join-Path $outDir ("PeekView-$Version-windows-x64")
@@ -48,6 +62,7 @@ Copy-Item -Force (Join-Path $repoRoot "THIRD_PARTY_NOTICES.md") (Join-Path $stag
 # Keep the relative paths referenced by README and THIRD_PARTY_NOTICES intact.
 $icons = New-Item -ItemType Directory -Force -Path (Join-Path $stageDir 'assets\icons')
 Copy-Item (Join-Path $repoRoot 'assets\icons\icon-02-prism-layers.svg') $icons.FullName
+Copy-Item -Recurse (Join-Path $repoRoot 'assets\screenshots') (Join-Path $stageDir 'assets')
 $notices = New-Item -ItemType Directory -Force -Path (Join-Path $stageDir 'third_party\pdfium')
 foreach ($name in @('LICENSE', 'VERSION', 'licenses')) {
     Copy-Item -Recurse (Join-Path $repoRoot "third_party\pdfium\$name") $notices.FullName

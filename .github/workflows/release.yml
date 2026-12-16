@@ -7,9 +7,8 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.1.0)"
+        description: "Release tag matching the Cargo workspace version (vX.Y.Z)"
         required: true
-        default: "v0.1.0"
 
 permissions:
   contents: write
@@ -17,6 +16,8 @@ permissions:
 jobs:
   build-windows-release:
     runs-on: windows-latest
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -31,19 +32,35 @@ jobs:
         run: cargo test --locked
 
       - name: Build Windows x64 Release
-        run: cargo build --release --locked
+        shell: pwsh
+        run: |
+          # Expose the SDK resource compiler for the icon and Windows version metadata.
+          $rc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\rc.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if ($rc) { $env:Path = "$($rc.DirectoryName);$env:Path" }
+          cargo build --workspace --release --locked
 
       - name: Package portable ZIP
         shell: pwsh
+        run: .\scripts\package_release.ps1 -Version $env:RELEASE_TAG -SkipBuild
+
+      # A release created with GitHub CLI can also trigger a tag build. Keep
+      # its verified ZIP, checksum and release notes together without replacing them.
+      - name: Check for an existing published release
+        id: existing
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
-          .\scripts\package_release.ps1 -Version $tag -SkipBuild
+          $tags = gh release list --limit 100 --exclude-drafts --json tagName --jq '.[].tagName'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($tags -ccontains $env:RELEASE_TAG) { 'published=true' >> $env:GITHUB_OUTPUT }
 
       - name: Publish GitHub Release
+        if: steps.existing.outputs.published != 'true'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
-          name: PeekView ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: PeekView ${{ env.RELEASE_TAG }}
           generate_release_notes: true
           files: |
             release/PeekView-*-windows-x64.zip

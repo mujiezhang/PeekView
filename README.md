@@ -8,18 +8,30 @@
     <img src="https://img.shields.io/badge/Built%20with-Rust-DEA584?style=flat-square&logo=rust" alt="Rust" />
     <img src="https://img.shields.io/badge/License-MIT-2EA043?style=flat-square" alt="MIT License" />
   </p>
-  <p>集 <strong>PDF 科研阅读与划词</strong> · <strong>内置中↔英双向 AI 翻译</strong> · <strong>图片/SVG 矢量图表</strong> · <strong>Excel / Word / PPTX 轻量预览</strong> · <strong>数十万行 TSV/CSV 表格</strong> · <strong>Markdown / TXT</strong> 于一体，单目录免安装，开箱即用。</p>
+  <p>用同一个窗口阅读 PDF、Office 文档、图片和文本，也可以把论文与图表并排查看。</p>
+  <p><strong><a href="https://github.com/mujiezhang/PeekView/releases/download/v0.3.0/PeekView-v0.3.0-windows-x64.zip">下载 v0.3.0 · Windows x64 便携版</a></strong>　·　<a href="https://github.com/mujiezhang/PeekView/releases/tag/v0.3.0">更新说明与 SHA-256 校验文件</a></p>
 </div>
 
----
+![在护眼主题中并排阅读 PDF 论文和图片](assets/screenshots/split.png)
 
-## 快速下载与使用（推荐普通用户）
+## v0.3.0 新功能
 
-无需安装 Rust 或任何运行库，下载绿色版压缩包即可直接运行：
+- **在文件夹里挑选图表**　启用资源管理器缩略图后，SVG 显示图形，PDF 显示第一页。浏览文件夹时无需启动阅读窗口。
+- **更快地切换和对照文件**　用 `Ctrl+K` 搜索操作或标签，拖动标签调整顺序，用 `Ctrl+Shift+T` 恢复误关的文件。分屏时可以交换左右窗格，调整窗口大小后保留分屏比例。
+- **小窗口也能完整操作**　首页和工具栏会随窗口宽度调整，较少使用的操作收进 `…` 菜单。PDF 侧栏、表格筛选和翻译设置也适配了窄窗口。
 
-1. 前往本仓库的 **[Releases](https://github.com/mujiezhang/PeekView/releases)** 页面，下载最新版的 `PeekView-vX.Y.Z-windows-x64.zip`。
-2. 解压到任意常用目录（例如 `D:\Tools\PeekView\`，保持 `peekview.exe`、`peekview_thumbnails.dll` 和 `pdfium.dll` 在同一文件夹内）。
-3. 双击 **`peekview.exe`** 启动，或直接将任意文件（支持一次拖入多个）拖进窗口即可阅读。
+<details>
+<summary>查看首页与 PDF 工具栏的小窗口对比</summary>
+
+![在 125% 显示缩放下，520 × 360 窗口的界面变化](assets/screenshots/compact.png)
+
+</details>
+
+## 下载与使用
+
+1. 在 **[最新发行版](https://github.com/mujiezhang/PeekView/releases/latest)** 的 Assets 中下载文件名以 `-windows-x64.zip` 结尾的便携包。
+2. 完整解压到常用目录，例如 `D:\Tools\PeekView\`。保持 `peekview.exe`、`peekview_thumbnails.dll` 和 `pdfium.dll` 在同一文件夹内。
+3. 双击 **`peekview.exe`** 启动，或直接将文件拖进窗口阅读。缩略图和系统打开方式可按需启用。
 
 ### 打开后怎么用
 
@@ -30,6 +42,8 @@
 - **恢复误关文件**　按 `Ctrl+Shift+T` 逐个重开最近关闭的文件。点击最后一个标签上的关闭按钮会回到首页，可直接选择最近关闭的文件。最多在内存中保留 12 条不同路径，首页显示最近 3 条，退出即清空。
 
 ### 在资源管理器中预览 SVG 和 PDF
+
+![资源管理器中的两个 SVG 和一个 PDF，启用前后对比](assets/screenshots/explorer.png)
 
 在解压目录打开 64 位 PowerShell，运行一次以下命令，就能让 Windows 显示 SVG 图形和 PDF 第一页。无需管理员权限，双击文件时仍使用原来的应用。
 
@@ -193,24 +207,23 @@ git clone https://github.com/mujiezhang/PeekView.git
 cd PeekView
 
 # 2. 运行全部单元测试（含真实中英文 PDF 划词与双向翻译检测测试）
-cargo test
+cargo test --workspace --locked
 
 # 3. 编译 Release 版本（自动复制 pdfium.dll 到 target\release\）
-cargo build --release
+cargo build --workspace --release --locked
 
 # 4. 直接运行
 .\target\release\peekview.exe
 .\target\release\peekview.exe "C:\path\to\paper.pdf"
 
-# 5. 一键打包免安装绿色发布包到 release\PeekView-v0.1.0-windows-x64.zip
-powershell -ExecutionPolicy Bypass -File .\scripts\package_release.ps1 -Version v0.1.0 -SkipBuild
+# 5. 使用 Cargo 工作区版本号打包，压缩包与校验文件保存在 release 目录
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\package_release.ps1 -SkipBuild
 ```
 
 ### 自动发布（GitHub Actions）
 
-仓库已内置 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) 与 [`.github/workflows/release.yml`](.github/workflows/release.yml)：
-- 每次推送到 `main` 分支自动在 `windows-latest` 上执行 `cargo test` 与 `cargo build --release` 验证。
-- 推送版本标签（例如 `git tag v0.1.0 && git push origin v0.1.0`）或在 Actions 页面手动触发 `Release` 工作流，会自动编译打包绿色版 `.zip` 与 `SHA256SUMS.txt` 并发布到 GitHub Releases。
+- [CI](.github/workflows/ci.yml) 在推送到 `main` 或提交拉取请求时运行 Windows 测试和发布构建。
+- [Release](.github/workflows/release.yml) 在推送 `v` 开头的版本标签时运行，也支持手动指定标签。标签应与根目录 `Cargo.toml` 中的工作区版本匹配。发布资产包括 Windows x64 便携包和 `SHA256SUMS.txt`。
 
 ---
 

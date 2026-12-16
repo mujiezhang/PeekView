@@ -1,7 +1,7 @@
 // Build script for PeekView:
 // 1. Copies pdfium.dll beside the compiled binary so `cargo run` and Release builds find PDFium.
-// 2. Compiles assets/icons/peekview.rc (Icon #2: Prism Layers) with windres and embeds it
-//    into peekview.exe so Windows Explorer, Taskbar, and Alt+Tab show the native app icon.
+// 2. Embed the Windows application icon and Cargo version in peekview.exe so
+//    Explorer shows the current release in the file properties.
 
 use std::env;
 use std::fs;
@@ -41,6 +41,24 @@ fn main() {
     let rc_path = manifest_dir.join("assets/icons/peekview.rc");
     let ico_path = manifest_dir.join("assets/icons/peekview.ico");
     if cfg!(target_os = "windows") && rc_path.exists() && ico_path.exists() {
+        // Both rc.exe and windres accept a generated resource file. Keep the
+        // numeric fields and the strings in sync with the workspace version.
+        let version = env!("CARGO_PKG_VERSION");
+        let numbers = format!(
+            "{},{},{},0",
+            env!("CARGO_PKG_VERSION_MAJOR"),
+            env!("CARGO_PKG_VERSION_MINOR"),
+            env!("CARGO_PKG_VERSION_PATCH")
+        );
+        let template = fs::read_to_string(&rc_path).expect("read Windows resources");
+        let rc_path = out_dir.join("peekview.rc");
+        fs::write(
+            &rc_path,
+            template
+                .replace("@VERSION_NUMBERS@", &numbers)
+                .replace("@VERSION@", version),
+        )
+        .expect("write Windows resources");
         let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
         let icon_dir = manifest_dir.join("assets/icons");
         let mut embedded = false;
