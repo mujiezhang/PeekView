@@ -3,7 +3,7 @@
 // - Intrinsic-width segmented controls (immune to `Layout::right_to_left` box stretching)
 // - Refined ghost/pill/primary buttons with soft hover & active states
 // - Unified zoom capsule (`- | 100% | +`) and page stepper styling
-// - Browser/Linear-grade document tabs with strictly disjoint body vs circular close (`×`) hit rects
+// - Measured single-line labels for tabs and status text
 
 use crate::theme::ThemePalette;
 use egui::{
@@ -59,6 +59,12 @@ pub enum Icon {
     Info,
     Markup,
     Freeze,
+    More,
+    Keyboard,
+    Activity,
+    Restore,
+    Photo,
+    Pause,
 }
 
 /// Paint a crisp, pixel-balanced 14–16px geometric vector icon centered at `c`.
@@ -69,6 +75,73 @@ pub fn draw_icon(painter: &Painter, c: Pos2, size: f32, icon: Icon, color: Color
     let thin = Stroke::new((sw * 0.85).max(1.1), color);
 
     match icon {
+        Icon::More => {
+            for offset in [-0.72, 0.0, 0.72] {
+                painter.circle_filled(c + Vec2::new(r * offset, 0.0), r * 0.17, color);
+            }
+        }
+        Icon::Keyboard => {
+            let rect = Rect::from_center_size(c, Vec2::new(1.9 * r, 1.35 * r));
+            painter.rect_stroke(rect, 2, thin, StrokeKind::Middle);
+            for y in [-0.32, 0.0] {
+                for x in -2..=2 {
+                    painter.circle_filled(c + r * Vec2::new(x as f32 * 0.32, y), sw * 0.43, color);
+                }
+            }
+            painter.hline(c.x - r * 0.38..=c.x + r * 0.38, c.y + r * 0.34, thin);
+        }
+        Icon::Activity => {
+            let pts = [
+                (-1.0, 0.08),
+                (-0.55, 0.08),
+                (-0.25, -0.75),
+                (0.23, 0.78),
+                (0.53, -0.12),
+                (1.0, -0.12),
+            ];
+            painter.add(egui::Shape::line(
+                pts.map(|(x, y)| c + r * Vec2::new(x, y)).to_vec(),
+                st,
+            ));
+        }
+        Icon::Restore => {
+            let pts = (0..=28)
+                .map(|i| c + Vec2::angled(TAU * (-0.5 + i as f32 / 32.0)) * r * 0.83)
+                .collect();
+            painter.add(egui::Shape::line(pts, st));
+            let end = c - Vec2::new(0.83 * r, 0.0);
+            painter.line_segment([end, end + Vec2::new(0.58 * r, 0.0)], st);
+            painter.line_segment([end, end - Vec2::new(0.0, 0.58 * r)], st);
+            painter.line_segment([c, c - Vec2::new(0.0, 0.48 * r)], thin);
+            painter.line_segment([c, c + Vec2::new(0.34 * r, 0.24 * r)], thin);
+        }
+        Icon::Photo => {
+            let rect = Rect::from_center_size(c, Vec2::new(1.72 * r, 1.5 * r));
+            painter.rect_stroke(rect, 2, st, StrokeKind::Middle);
+            painter.circle_filled(c - Vec2::new(0.33 * r, 0.27 * r), 0.18 * r, color);
+            painter.add(egui::Shape::line(
+                vec![
+                    rect.left_bottom() + Vec2::new(0.08 * r, -0.10 * r),
+                    c + r * Vec2::new(-0.32, 0.20),
+                    c + r * Vec2::new(-0.08, 0.42),
+                    c + r * Vec2::new(0.45, -0.11),
+                    c + r * Vec2::new(0.85, 0.27),
+                ],
+                thin,
+            ));
+        }
+        Icon::Pause => {
+            for x in [-0.35, 0.35] {
+                painter.rect_filled(
+                    Rect::from_center_size(
+                        c + Vec2::new(x * r, 0.0),
+                        Vec2::new(0.36 * r, 1.45 * r),
+                    ),
+                    1,
+                    color,
+                );
+            }
+        }
         Icon::FolderOpen => {
             let pts = vec![
                 Pos2::new(c.x - r * 0.82, c.y - r * 0.58),
@@ -86,18 +159,27 @@ pub fn draw_icon(painter: &Painter, c: Pos2, size: f32, icon: Icon, color: Color
             painter.rect_stroke(rect, CornerRadius::same(2), st, StrokeKind::Middle);
             let split_x = rect.min.x + rect.width() * 0.36;
             painter.line_segment(
-                [Pos2::new(split_x, rect.min.y), Pos2::new(split_x, rect.max.y)],
+                [
+                    Pos2::new(split_x, rect.min.y),
+                    Pos2::new(split_x, rect.max.y),
+                ],
                 st,
             );
             let tx0 = rect.min.x + 2.2;
             let tx1 = split_x - 2.2;
             if tx1 > tx0 {
                 painter.line_segment(
-                    [Pos2::new(tx0, c.y - r * 0.22), Pos2::new(tx1, c.y - r * 0.22)],
+                    [
+                        Pos2::new(tx0, c.y - r * 0.22),
+                        Pos2::new(tx1, c.y - r * 0.22),
+                    ],
                     thin,
                 );
                 painter.line_segment(
-                    [Pos2::new(tx0, c.y + r * 0.14), Pos2::new(tx1, c.y + r * 0.14)],
+                    [
+                        Pos2::new(tx0, c.y + r * 0.14),
+                        Pos2::new(tx1, c.y + r * 0.14),
+                    ],
                     thin,
                 );
             }
@@ -522,8 +604,14 @@ pub fn draw_icon(painter: &Painter, c: Pos2, size: f32, icon: Icon, color: Color
         }
         Icon::Close => {
             let d = r * 0.48;
-            painter.line_segment([Pos2::new(c.x - d, c.y - d), Pos2::new(c.x + d, c.y + d)], st);
-            painter.line_segment([Pos2::new(c.x + d, c.y - d), Pos2::new(c.x - d, c.y + d)], st);
+            painter.line_segment(
+                [Pos2::new(c.x - d, c.y - d), Pos2::new(c.x + d, c.y + d)],
+                st,
+            );
+            painter.line_segment(
+                [Pos2::new(c.x + d, c.y - d), Pos2::new(c.x - d, c.y + d)],
+                st,
+            );
         }
         Icon::Translate => {
             // Crisp bilingual "文/A" glyph: left top-half stylized 文, right bottom-half A
@@ -534,10 +622,25 @@ pub fn draw_icon(painter: &Painter, c: Pos2, size: f32, icon: Icon, color: Color
             let yb = c.y + r * 0.22;
             // Top horizontal bar + stem of 文
             painter.line_segment([Pos2::new(x0, ym), Pos2::new(x1, ym)], st);
-            painter.line_segment([Pos2::new((x0 + x1) * 0.5, y0), Pos2::new((x0 + x1) * 0.5, ym)], st);
+            painter.line_segment(
+                [
+                    Pos2::new((x0 + x1) * 0.5, y0),
+                    Pos2::new((x0 + x1) * 0.5, ym),
+                ],
+                st,
+            );
             // Crossing strokes of 文
-            painter.line_segment([Pos2::new(x1 - r * 0.12, ym), Pos2::new(x0 + r * 0.08, yb)], thin);
-            painter.line_segment([Pos2::new(x0 + r * 0.18, ym + r * 0.08), Pos2::new(x1 - r * 0.04, yb)], thin);
+            painter.line_segment(
+                [Pos2::new(x1 - r * 0.12, ym), Pos2::new(x0 + r * 0.08, yb)],
+                thin,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(x0 + r * 0.18, ym + r * 0.08),
+                    Pos2::new(x1 - r * 0.04, yb),
+                ],
+                thin,
+            );
             // Bottom-right crisp 'A'
             let ax = c.x + r * 0.38;
             let ay0 = c.y - r * 0.16;
@@ -587,9 +690,15 @@ pub fn draw_icon(painter: &Painter, c: Pos2, size: f32, icon: Icon, color: Color
             let arm = r * 0.40;
             painter.add(egui::Shape::line(
                 vec![
-                    Pos2::new(tip.x - tx * arm - nx * arm * 0.6, tip.y - ty * arm - ny * arm * 0.6),
+                    Pos2::new(
+                        tip.x - tx * arm - nx * arm * 0.6,
+                        tip.y - ty * arm - ny * arm * 0.6,
+                    ),
                     tip,
-                    Pos2::new(tip.x - tx * arm + nx * arm * 0.6, tip.y - ty * arm + ny * arm * 0.6),
+                    Pos2::new(
+                        tip.x - tx * arm + nx * arm * 0.6,
+                        tip.y - ty * arm + ny * arm * 0.6,
+                    ),
                 ],
                 st,
             ));
@@ -597,15 +706,24 @@ pub fn draw_icon(painter: &Painter, c: Pos2, size: f32, icon: Icon, color: Color
         Icon::Pin => {
             // Diagonal thumbtack pin
             painter.line_segment(
-                [Pos2::new(c.x - r * 0.15, c.y - r * 0.70), Pos2::new(c.x + r * 0.68, c.y + r * 0.12)],
+                [
+                    Pos2::new(c.x - r * 0.15, c.y - r * 0.70),
+                    Pos2::new(c.x + r * 0.68, c.y + r * 0.12),
+                ],
                 st,
             );
             painter.line_segment(
-                [Pos2::new(c.x - r * 0.45, c.y + r * 0.45), Pos2::new(c.x + r * 0.25, c.y - r * 0.25)],
+                [
+                    Pos2::new(c.x - r * 0.45, c.y + r * 0.45),
+                    Pos2::new(c.x + r * 0.25, c.y - r * 0.25),
+                ],
                 st,
             );
             painter.line_segment(
-                [Pos2::new(c.x - r * 0.72, c.y + r * 0.72), Pos2::new(c.x - r * 0.30, c.y + r * 0.30)],
+                [
+                    Pos2::new(c.x - r * 0.72, c.y + r * 0.72),
+                    Pos2::new(c.x - r * 0.30, c.y + r * 0.30),
+                ],
                 thin,
             );
         }
@@ -632,7 +750,10 @@ pub fn draw_icon(painter: &Painter, c: Pos2, size: f32, icon: Icon, color: Color
         Icon::Download => {
             // Downward arrow into clean tray
             painter.line_segment(
-                [Pos2::new(c.x, c.y - r * 0.68), Pos2::new(c.x, c.y + r * 0.24)],
+                [
+                    Pos2::new(c.x, c.y - r * 0.68),
+                    Pos2::new(c.x, c.y + r * 0.24),
+                ],
                 st,
             );
             painter.add(egui::Shape::line(
@@ -673,7 +794,10 @@ pub fn draw_icon(painter: &Painter, c: Pos2, size: f32, icon: Icon, color: Color
             painter.circle_stroke(c, r * 0.72, st);
             painter.circle_filled(Pos2::new(c.x, c.y - r * 0.30), (r * 0.13).max(1.1), color);
             painter.line_segment(
-                [Pos2::new(c.x, c.y - r * 0.04), Pos2::new(c.x, c.y + r * 0.38)],
+                [
+                    Pos2::new(c.x, c.y - r * 0.04),
+                    Pos2::new(c.x, c.y + r * 0.38),
+                ],
                 st,
             );
         }
@@ -693,11 +817,17 @@ pub fn draw_icon(painter: &Painter, c: Pos2, size: f32, icon: Icon, color: Color
                 thin,
             ));
             painter.line_segment(
-                [Pos2::new(c.x - r * 0.40, c.y - r * 0.24), Pos2::new(c.x + r * 0.40, c.y - r * 0.24)],
+                [
+                    Pos2::new(c.x - r * 0.40, c.y - r * 0.24),
+                    Pos2::new(c.x + r * 0.40, c.y - r * 0.24),
+                ],
                 thin,
             );
             painter.line_segment(
-                [Pos2::new(c.x - r * 0.40, c.y + r * 0.06), Pos2::new(c.x + r * 0.20, c.y + r * 0.06)],
+                [
+                    Pos2::new(c.x - r * 0.40, c.y + r * 0.06),
+                    Pos2::new(c.x + r * 0.20, c.y + r * 0.06),
+                ],
                 thin,
             );
         }
@@ -711,7 +841,10 @@ pub fn draw_icon(painter: &Painter, c: Pos2, size: f32, icon: Icon, color: Color
             painter.rect_filled(top_band, CornerRadius::same(1), color.gamma_multiply(0.35));
             painter.rect_stroke(outer, CornerRadius::same(2), thin, StrokeKind::Inside);
             painter.line_segment(
-                [Pos2::new(outer.min.x, top_band.max.y), Pos2::new(outer.max.x, top_band.max.y)],
+                [
+                    Pos2::new(outer.min.x, top_band.max.y),
+                    Pos2::new(outer.max.x, top_band.max.y),
+                ],
                 st,
             );
             painter.line_segment(
@@ -735,7 +868,41 @@ pub fn toolbar_divider(ui: &mut Ui, pal: &ThemePalette) {
     );
 }
 
-/// Sleek ghost/active/primary toolbar button with exact intrinsic width and uniform 26px height.
+/// The toolbar planner and the widgets use the same measurements, including fractional DPI.
+pub const BUTTON_SIZE: f32 = 28.0;
+const ICON_SIZE: f32 = 15.5;
+
+fn label_width(ui: &Ui, label: &str, size: f32) -> f32 {
+    ui.painter()
+        .layout_no_wrap(label.to_owned(), FontId::proportional(size), Color32::WHITE)
+        .size()
+        .x
+}
+
+pub fn button_width(ui: &Ui, icon: bool, label: Option<&str>) -> f32 {
+    let Some(label) = label else {
+        return BUTTON_SIZE;
+    };
+    let padding = if icon {
+        9.0 + ICON_SIZE + 6.0 + 10.0
+    } else {
+        20.0
+    };
+    (padding + label_width(ui, label, 12.8)).ceil()
+}
+
+pub fn focus_ring(ui: &Ui, resp: &Response, pal: &ThemePalette) {
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            resp.rect,
+            6,
+            Stroke::new(1.5, pal.accent),
+            StrokeKind::Inside,
+        );
+    }
+}
+
+/// A toolbar button with quiet, selected and primary variants.
 pub fn tool_button(
     ui: &mut Ui,
     pal: &ThemePalette,
@@ -745,24 +912,13 @@ pub fn tool_button(
     primary: bool,
     tooltip: &str,
 ) -> Response {
-    let height = 26.0;
-    let font_id = FontId::proportional(12.2);
-    let icon_size = 13.5;
-
-    let galley = label.map(|txt| {
-        ui.painter()
-            .layout_no_wrap(txt.to_owned(), font_id.clone(), Color32::WHITE)
-    });
-    let text_w = galley.as_ref().map(|g| g.size().x).unwrap_or(0.0);
+    let height = BUTTON_SIZE;
+    let font_id = FontId::proportional(12.8);
+    let icon_size = ICON_SIZE;
     let has_icon = icon.is_some();
-    let has_text = galley.is_some();
-
-    let total_w = match (has_icon, has_text) {
-        (true, true) => 9.0 + icon_size + 5.5 + text_w + 10.0,
-        (true, false) => 26.0,
-        (false, true) => 10.0 + text_w + 10.0,
-        (false, false) => 26.0,
-    };
+    let has_text = label.is_some();
+    let total_w = button_width(ui, has_icon, label);
+    let text_w = total_w - 20.0;
 
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w.ceil(), height), Sense::click());
     if resp.hovered() {
@@ -782,11 +938,11 @@ pub fn tool_button(
             } else {
                 base
             };
-            (fill, Stroke::NONE, Color32::WHITE, Color32::WHITE)
+            (fill, Stroke::NONE, pal.on_accent, pal.on_accent)
         } else if active {
             (
                 pal.active_pill_bg,
-                Stroke::new(1.0, pal.accent.linear_multiply(0.38)),
+                Stroke::NONE,
                 pal.active_pill_text,
                 pal.accent,
             )
@@ -815,7 +971,7 @@ pub fn tool_button(
         if let Some(ic) = icon {
             let ic_center = Pos2::new(cur_x + icon_size * 0.5, rect.center().y);
             draw_icon(p, ic_center, icon_size, ic, icon_col);
-            cur_x += icon_size + 5.5;
+            cur_x += icon_size + 6.0;
         }
         if let Some(txt) = label {
             p.text(
@@ -828,6 +984,7 @@ pub fn tool_button(
         }
     }
 
+    focus_ring(ui, &resp, pal);
     if tooltip.is_empty() {
         resp
     } else {
@@ -867,7 +1024,11 @@ pub fn dropdown_button(
         } else if hovered {
             (pal.hover_fill, Stroke::new(1.0, pal.border), pal.text)
         } else {
-            (pal.control_bg, Stroke::new(1.0, pal.border.linear_multiply(0.8)), pal.text)
+            (
+                pal.control_bg,
+                Stroke::new(1.0, pal.border.linear_multiply(0.8)),
+                pal.text,
+            )
         };
 
         let p = ui.painter();
@@ -889,11 +1050,16 @@ pub fn dropdown_button(
         );
     }
 
+    focus_ring(ui, &resp, pal);
     if tooltip.is_empty() {
         resp
     } else {
         resp.on_hover_text(tooltip)
     }
+}
+
+pub fn outlined_button_width(ui: &Ui, icon: bool, label: &str) -> f32 {
+    (label_width(ui, label, 12.0) + if icon { 37.0 } else { 22.0 }).ceil()
 }
 
 /// Outlined secondary button (subtle surface fill + 1px hairline border) for modal forms.
@@ -905,19 +1071,10 @@ pub fn outlined_button(
     active: bool,
     tooltip: &str,
 ) -> Response {
-    let height = 26.0;
+    let height = BUTTON_SIZE;
     let font_id = FontId::proportional(12.0);
     let icon_size = 13.0;
-    let text_w = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), font_id.clone(), Color32::WHITE)
-        .size()
-        .x;
-    let total_w = if icon.is_some() {
-        9.0 + icon_size + 5.0 + text_w + 10.0
-    } else {
-        11.0 + text_w + 11.0
-    };
+    let total_w = outlined_button_width(ui, icon.is_some(), label);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w.ceil(), height), Sense::click());
     if resp.hovered() {
         ui.set_cursor_icon(CursorIcon::PointingHand);
@@ -932,20 +1089,43 @@ pub fn outlined_button(
                 pal.accent,
             )
         } else if hovered {
-            (pal.hover_fill, Stroke::new(1.0, pal.border), pal.text, pal.text)
+            (
+                pal.hover_fill,
+                Stroke::new(1.0, pal.border),
+                pal.text,
+                pal.text,
+            )
         } else {
-            (pal.control_bg, Stroke::new(1.0, pal.border), pal.text, pal.muted)
+            (
+                pal.control_bg,
+                Stroke::new(1.0, pal.border),
+                pal.text,
+                pal.muted,
+            )
         };
         let p = ui.painter();
         p.rect_filled(rect, CornerRadius::same(6), bg);
         p.rect_stroke(rect, CornerRadius::same(6), border, StrokeKind::Inside);
-        let mut x = rect.min.x + if icon.is_some() { 9.0 } else { (rect.width() - text_w) * 0.5 };
+        let mut x = rect.min.x + if icon.is_some() { 9.0 } else { 11.0 };
         if let Some(ic) = icon {
-            draw_icon(p, Pos2::new(x + icon_size * 0.5, rect.center().y), icon_size, ic, ic_col);
+            draw_icon(
+                p,
+                Pos2::new(x + icon_size * 0.5, rect.center().y),
+                icon_size,
+                ic,
+                ic_col,
+            );
             x += icon_size + 5.0;
         }
-        p.text(Pos2::new(x, rect.center().y), Align2::LEFT_CENTER, label, font_id, fg);
+        p.text(
+            Pos2::new(x, rect.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            font_id,
+            fg,
+        );
     }
+    focus_ring(ui, &resp, pal);
     if tooltip.is_empty() {
         resp
     } else {
@@ -953,7 +1133,7 @@ pub fn outlined_button(
     }
 }
 
-/// Crisp 26×26 square icon button for compact toolbar controls.
+/// Square icon button for compact toolbar controls.
 pub fn icon_button(
     ui: &mut Ui,
     pal: &ThemePalette,
@@ -965,12 +1145,7 @@ pub fn icon_button(
 }
 
 /// Crisp circular close button for floating popovers (search bar, performance panel).
-pub fn close_circle_button(
-    ui: &mut Ui,
-    pal: &ThemePalette,
-    size: f32,
-    tooltip: &str,
-) -> Response {
+pub fn close_circle_button(ui: &mut Ui, pal: &ThemePalette, size: f32, tooltip: &str) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     if resp.hovered() {
         ui.set_cursor_icon(CursorIcon::PointingHand);
@@ -981,14 +1156,48 @@ pub fn close_circle_button(
         if hovered {
             p.circle_filled(rect.center(), size * 0.48, pal.close_hover_bg);
         }
-        let fg = if hovered { pal.close_hover_fg } else { pal.muted };
+        let fg = if hovered {
+            pal.close_hover_fg
+        } else {
+            pal.muted
+        };
         draw_icon(p, rect.center(), size * 0.54, Icon::Close, fg);
     }
+    focus_ring(ui, &resp, pal);
     if tooltip.is_empty() {
         resp
     } else {
         resp.on_hover_text(tooltip)
     }
+}
+
+fn segment_width(ui: &Ui, icon: bool, label: &str) -> f32 {
+    let tw = if label.is_empty() {
+        0.0
+    } else {
+        label_width(ui, label, 12.0)
+    };
+    match (icon, !label.is_empty()) {
+        (true, true) => (8.0 + 12.5 + 4.5 + tw + 9.0).ceil(),
+        (true, false) => 26.0,
+        (false, true) => (9.0 + tw + 9.0).ceil(),
+        (false, false) => 24.0,
+    }
+}
+
+const TRACK_PAD: f32 = 2.0;
+const SEGMENT_GAP: f32 = 2.0;
+
+fn track_padding(count: usize) -> f32 {
+    2.0 * TRACK_PAD + SEGMENT_GAP * count.saturating_sub(1) as f32
+}
+
+pub fn segments_width(ui: &Ui, icons: bool, labels: &[&str]) -> f32 {
+    track_padding(labels.len())
+        + labels
+            .iter()
+            .map(|text| segment_width(ui, icons, text))
+            .sum::<f32>()
 }
 
 /// Exact-width elevated pill segmented control (e.g. `明亮 | 护眼 | 夜间`, `单页 | 双页`, `适合宽度 | 适合整页`).
@@ -1003,36 +1212,16 @@ pub fn segmented_control<T: Copy + Eq>(
     if items.is_empty() {
         return None;
     }
-    let height = 26.0;
-    let pad_outer = 2.0;
-    let seg_gap = 2.0;
+    let height = BUTTON_SIZE;
+    let pad_outer = TRACK_PAD;
     let font_id = FontId::proportional(12.0);
     let icon_size = 12.5;
 
-    let mut widths = Vec::with_capacity(items.len());
-    let mut total_w = pad_outer * 2.0;
-    for (i, &(_, icon, label, _)) in items.iter().enumerate() {
-        let tw = if label.is_empty() {
-            0.0
-        } else {
-            ui.painter()
-                .layout_no_wrap(label.to_owned(), font_id.clone(), Color32::WHITE)
-                .size()
-                .x
-        };
-        let w = match (icon.is_some(), !label.is_empty()) {
-            (true, true) => 8.0 + icon_size + 4.5 + tw + 9.0,
-            (true, false) => 26.0,
-            (false, true) => 9.0 + tw + 9.0,
-            (false, false) => 24.0,
-        };
-        let w = w.ceil();
-        widths.push(w);
-        total_w += w;
-        if i + 1 < items.len() {
-            total_w += seg_gap;
-        }
-    }
+    let widths: Vec<_> = items
+        .iter()
+        .map(|(_, icon, label, _)| segment_width(ui, icon.is_some(), label))
+        .collect();
+    let total_w = track_padding(items.len()) + widths.iter().sum::<f32>();
 
     let (track_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, height), Sense::hover());
     let p = ui.painter();
@@ -1057,7 +1246,7 @@ pub fn segmented_control<T: Copy + Eq>(
             Pos2::new(cursor_x, track_rect.min.y + pad_outer),
             Vec2::new(w, inner_h),
         );
-        cursor_x += w + seg_gap;
+        cursor_x += w + SEGMENT_GAP;
 
         let resp = ui.interact(seg_rect, base_id.with(idx), Sense::click());
         let hovered = resp.hovered();
@@ -1066,9 +1255,6 @@ pub fn segmented_control<T: Copy + Eq>(
         }
         if resp.clicked() && val != current {
             clicked_val = Some(val);
-        }
-        if !tip.is_empty() {
-            let _ = resp.on_hover_text(tip);
         }
 
         if ui.is_rect_visible(seg_rect) {
@@ -1125,6 +1311,10 @@ pub fn segmented_control<T: Copy + Eq>(
                 );
             }
         }
+        focus_ring(ui, &resp, pal);
+        if !tip.is_empty() {
+            let _ = resp.on_hover_text(tip);
+        }
     }
 
     clicked_val
@@ -1138,7 +1328,9 @@ pub enum ZoomAction {
     In,
 }
 
-/// Sleek unified zoom capsule `[ − | 100% | + ]` with clickable percentage reset.
+pub const ZOOM_WIDTH: f32 = 112.0;
+
+/// Unified zoom capsule `[ − | 100% | + ]` with clickable percentage reset.
 pub fn zoom_capsule(
     ui: &mut Ui,
     pal: &ThemePalette,
@@ -1148,17 +1340,12 @@ pub fn zoom_capsule(
     tip_reset: &str,
     tip_plus: &str,
 ) -> ZoomAction {
-    let height = 26.0;
-    let btn_w = 24.0;
+    let height = BUTTON_SIZE;
+    // Reserve five digits so the next control does not move when zoom crosses 100%.
+    let btn_w = 26.0;
     let pct_label = format!("{:.0}%", zoom_pct);
-    let pct_w = if pct_label.len() >= 6 {
-        62.0
-    } else if pct_label.len() >= 5 {
-        54.0
-    } else {
-        46.0
-    };
-    let total_w = btn_w + pct_w + btn_w;
+    let total_w = ZOOM_WIDTH;
+    let pct_w = total_w - 2.0 * btn_w;
 
     let (rect, _) = ui.allocate_exact_size(Vec2::new(total_w, height), Sense::hover());
     let p = ui.painter();
@@ -1172,7 +1359,10 @@ pub fn zoom_capsule(
     );
 
     let r_minus = Rect::from_min_size(rect.min, Vec2::new(btn_w, height));
-    let r_pct = Rect::from_min_size(Pos2::new(r_minus.max.x, rect.min.y), Vec2::new(pct_w, height));
+    let r_pct = Rect::from_min_size(
+        Pos2::new(r_minus.max.x, rect.min.y),
+        Vec2::new(pct_w, height),
+    );
     let r_plus = Rect::from_min_size(Pos2::new(r_pct.max.x, rect.min.y), Vec2::new(btn_w, height));
 
     let base_id = ui.scope_id().with(id_salt);
@@ -1211,13 +1401,17 @@ pub fn zoom_capsule(
             r_minus.center(),
             12.0,
             Icon::ZoomOut,
-            if resp_m.hovered() { pal.text } else { pal.muted },
+            if resp_m.hovered() {
+                pal.text
+            } else {
+                pal.muted
+            },
         );
         p.text(
             r_pct.center(),
             Align2::CENTER_CENTER,
             &pct_label,
-            FontId::proportional(11.8),
+            FontId::proportional(12.7),
             pal.text,
         );
         draw_icon(
@@ -1225,10 +1419,17 @@ pub fn zoom_capsule(
             r_plus.center(),
             12.0,
             Icon::ZoomIn,
-            if resp_p.hovered() { pal.text } else { pal.muted },
+            if resp_p.hovered() {
+                pal.text
+            } else {
+                pal.muted
+            },
         );
     }
 
+    for resp in [&resp_m, &resp_c, &resp_p] {
+        focus_ring(ui, resp, pal);
+    }
     let mut action = ZoomAction::None;
     if resp_m.clicked() {
         action = ZoomAction::Out;
@@ -1249,185 +1450,21 @@ pub fn zoom_capsule(
     action
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TabAction {
-    None,
-    Select,
-    Close,
-}
-
-/// High-craft browser/Linear-style document tab.
-/// **Strictly disjoint hit rects**: `body_rect` ends exactly where `close_rect` starts,
-/// so clicking `×` ALWAYS closes this exact tab on the first click (never intercepted!).
-#[allow(clippy::too_many_arguments)]
-pub fn tab_item(
-    ui: &mut Ui,
-    pal: &ThemePalette,
-    tab_id: u64,
-    badge: &str,
-    badge_color: Color32,
-    title: &str,
-    split_tag: Option<&str>,
-    is_focused: bool,
-    is_other_visible: bool,
-    tooltip: &str,
-) -> TabAction {
-    let height = 28.0;
-    let close_zone_w = 26.0;
-    let title_font = FontId::proportional(12.2);
-    let badge_font = FontId::proportional(9.8);
-
-    let badge_galley = ui
-        .painter()
-        .layout_no_wrap(badge.to_owned(), badge_font.clone(), badge_color);
-    let badge_pill_w = badge_galley.size().x + 8.0;
-
-    let split_w = if split_tag.is_some() { 18.0 } else { 0.0 };
-
-    let title_galley = ui
-        .painter()
-        .layout_no_wrap(title.to_owned(), title_font.clone(), pal.text);
-    let max_title_w = 152.0;
-    let desired_title_w = title_galley.size().x.min(max_title_w);
-
-    let total_w = (10.0 + split_w + badge_pill_w + 6.0 + desired_title_w + 6.0 + close_zone_w)
-        .clamp(112.0, 232.0);
-
-    let (tab_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, height), Sense::hover());
-
-    // Strictly disjoint hit rectangles: body on left, close on right!
-    let split_x = (tab_rect.max.x - close_zone_w).max(tab_rect.min.x + 20.0);
-    let body_rect = Rect::from_min_max(tab_rect.min, Pos2::new(split_x, tab_rect.max.y));
-    let close_rect = Rect::from_min_max(Pos2::new(split_x, tab_rect.min.y), tab_rect.max);
-
-    let base_id = ui.scope_id().with(("pv_tab", tab_id));
-    let body_resp = ui.interact(body_rect, base_id.with("body"), Sense::click());
-    let close_resp = ui.interact(close_rect, base_id.with("close"), Sense::click());
-
-    let tab_hovered = body_resp.hovered() || close_resp.hovered();
-    if tab_hovered {
-        ui.set_cursor_icon(CursorIcon::PointingHand);
-    }
-
-    if ui.is_rect_visible(tab_rect) {
-        let p = ui.painter();
-        let tab_radius = CornerRadius::same(7);
-
-        if is_focused {
-            // Subtle floating shadow + crisp elevated card tab (Linear / Arc style)
-            p.rect_filled(
-                tab_rect.translate(Vec2::new(0.0, 1.0)),
-                tab_radius,
-                pal.shadow_color.linear_multiply(0.55),
-            );
-            p.rect_filled(tab_rect, tab_radius, pal.tab_active_bg);
-            p.rect_stroke(
-                tab_rect,
-                tab_radius,
-                Stroke::new(1.0, pal.border),
-                StrokeKind::Inside,
-            );
-            // Precision 2px accent bar along top edge of active tab
-            let accent_bar = Rect::from_min_max(
-                Pos2::new(tab_rect.min.x + 10.0, tab_rect.min.y + 0.5),
-                Pos2::new(tab_rect.max.x - 10.0, tab_rect.min.y + 2.5),
-            );
-            p.rect_filled(accent_bar, CornerRadius::same(1), pal.accent);
-        } else if is_other_visible {
-            p.rect_filled(tab_rect, tab_radius, pal.surface_odd);
-            p.rect_stroke(
-                tab_rect,
-                tab_radius,
-                Stroke::new(1.0, pal.border.linear_multiply(0.85)),
-                StrokeKind::Inside,
-            );
-        } else if tab_hovered {
-            p.rect_filled(tab_rect, tab_radius, pal.tab_hover_bg);
-        }
-
-        let cy = tab_rect.center().y;
-        let mut x = tab_rect.min.x + 9.0;
-
-        if let Some(tag) = split_tag {
-            let tag_rect = Rect::from_center_size(Pos2::new(x + 7.0, cy), Vec2::new(15.0, 15.0));
-            p.rect_filled(tag_rect, CornerRadius::same(4), pal.active_pill_bg);
-            p.text(
-                tag_rect.center(),
-                Align2::CENTER_CENTER,
-                tag,
-                FontId::proportional(9.5),
-                pal.active_pill_text,
-            );
-            x += split_w;
-        }
-
-        let badge_rect = Rect::from_center_size(
-            Pos2::new(x + badge_pill_w * 0.5, cy),
-            Vec2::new(badge_pill_w, 16.0),
-        );
-        let badge_bg = Color32::from_rgba_unmultiplied(
-            badge_color.r(),
-            badge_color.g(),
-            badge_color.b(),
-            30,
-        );
-        p.rect_filled(badge_rect, CornerRadius::same(4), badge_bg);
-        p.text(
-            badge_rect.center(),
-            Align2::CENTER_CENTER,
-            badge,
-            badge_font,
-            badge_color,
-        );
-        x += badge_pill_w + 6.0;
-
-        let title_clip = Rect::from_min_max(
-            Pos2::new(x, tab_rect.min.y),
-            Pos2::new((close_rect.min.x - 3.0).max(x + 8.0), tab_rect.max.y),
-        );
-        let title_col = if is_focused || tab_hovered || is_other_visible {
-            pal.text
-        } else {
-            pal.muted
-        };
-        p.with_clip_rect(title_clip).text(
-            Pos2::new(x, cy),
-            Align2::LEFT_CENTER,
-            title,
-            title_font,
-            title_col,
-        );
-
-        let close_center = Pos2::new(close_rect.center().x, cy);
-        let close_hovered = close_resp.hovered();
-        if close_hovered {
-            p.circle_filled(close_center, 8.5, pal.close_hover_bg);
-        }
-        let close_col = if close_hovered {
-            pal.close_hover_fg
-        } else if is_focused || tab_hovered {
-            pal.text.linear_multiply(0.75)
-        } else {
-            pal.muted.linear_multiply(0.75)
-        };
-        draw_icon(p, close_center, 9.5, Icon::Close, close_col);
-    }
-
-    let action = if close_resp.clicked() || close_resp.middle_clicked() || body_resp.middle_clicked()
-    {
-        TabAction::Close
-    } else if body_resp.clicked() {
-        TabAction::Select
-    } else {
-        TabAction::None
-    };
-
-    if !tooltip.is_empty() {
-        let _ = body_resp.on_hover_text(tooltip);
-    }
-    let _ = close_resp.on_hover_text("关闭标签页 (Ctrl+W)");
-
-    action
+/// Paint one line with a real ellipsis at the measured edge. Return whether it was elided.
+pub fn text_line(ui: &Ui, rect: Rect, text: &str, size: f32, color: Color32) -> bool {
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        text.to_owned(),
+        FontId::proportional(size),
+        color,
+    );
+    job.wrap.max_width = rect.width().max(1.0);
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    let galley = ui.painter().layout_job(job);
+    let elided = galley.elided;
+    let pos = Pos2::new(rect.left(), rect.center().y - galley.size().y * 0.5);
+    ui.painter_at(rect).galley(pos, galley, color);
+    elided
 }
 
 /// Soft-tinted inline pill badge (for empty home format tags, metadata pills, etc.).

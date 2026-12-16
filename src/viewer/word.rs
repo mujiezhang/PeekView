@@ -1330,7 +1330,7 @@ impl WordViewer {
             self.zoom = self.target_zoom;
         }
 
-        if search.open {
+        if search.open || !self.last_search_query.is_empty() {
             self.trigger_search(search, ctx);
         }
 
@@ -1497,13 +1497,15 @@ impl WordViewer {
         }
 
         // Collapsible left sidebar: Document Outline + Rendered Page Thumbnails (`Ctrl+B`)
-        if self.show_sidebar {
+        // Hide the rail temporarily when there is no room for a readable canvas.
+        let rail_max = (ui.available_width() * 0.35).min(320.0);
+        if self.show_sidebar && rail_max >= 160.0 {
             let mut jump_page: Option<usize> = None;
             let mut need_thumbs: Vec<usize> = Vec::new();
             egui::Panel::left(("wc_sidebar", &self.path))
                 .resizable(true)
                 .default_size(216.0)
-                .size_range(160.0..=320.0)
+                .size_range(160.0..=rail_max)
                 .frame(
                     Frame::NONE
                         .fill(pal.sidebar_bg)

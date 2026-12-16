@@ -823,7 +823,7 @@ impl TableViewer {
     ) -> bool {
         let ctx = ui.ctx().clone();
         let pal = theme.palette();
-        if search.open {
+        if search.open || !self.last_query.is_empty() {
             self.trigger_search(search, &ctx);
         }
 

@@ -191,16 +191,7 @@ struct RequestedSvgPatch {
 /// Shared lazy-initialized system font database for SVG text rendering (never loaded unless an SVG is opened).
 fn svg_fontdb() -> &'static Arc<resvg::usvg::fontdb::Database> {
     static DB: OnceLock<Arc<resvg::usvg::fontdb::Database>> = OnceLock::new();
-    DB.get_or_init(|| {
-        let mut db = resvg::usvg::fontdb::Database::new();
-        db.load_system_fonts();
-        // Configure clean generic font families so scientific SVGs (R ggplot2 / Matplotlib / Illustrator)
-        // using `sans-serif` / `monospace` match standard publication metrics instead of serif fallback.
-        db.set_sans_serif_family("Arial");
-        db.set_serif_family("Times New Roman");
-        db.set_monospace_family("Consolas");
-        Arc::new(db)
-    })
+    DB.get_or_init(crate::svg_fonts::load)
 }
 
 /// Public helper also reused by Markdown viewer to decode local PNG/JPEG/WebP/GIF/BMP/TIFF/SVG images.

@@ -2884,6 +2884,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "peekview-thumbnails"
+version = "0.2.0"
+dependencies = [
+ "libloading",
+ "memmap2",
+ "parking_lot",
+ "resvg",
+ "windows-core",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "peniko"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

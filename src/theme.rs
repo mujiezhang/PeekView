@@ -54,15 +54,16 @@ impl AppTheme {
                 segment_active: Color32::from_rgb(255, 255, 255),
                 control_bg: Color32::from_rgb(248, 249, 252),
                 hover_fill: Color32::from_rgba_unmultiplied(15, 23, 42, 13),
-                active_pill_bg: Color32::from_rgba_unmultiplied(37, 99, 235, 26),
+                active_pill_bg: Color32::from_rgba_unmultiplied(43, 95, 218, 26),
                 active_pill_text: Color32::from_rgb(29, 78, 216),
-                border: Color32::from_rgb(222, 227, 236),
+                border: Color32::from_rgb(216, 223, 234),
                 divider: Color32::from_rgb(226, 231, 240),
                 text: Color32::from_rgb(20, 26, 36),
-                muted: Color32::from_rgb(100, 110, 128),
-                accent: Color32::from_rgb(37, 99, 235),
+                muted: Color32::from_rgb(86, 101, 122),
+                accent: Color32::from_rgb(43, 95, 218),
+                on_accent: Color32::WHITE,
                 link: Color32::from_rgb(29, 78, 216),
-                selection_bg: Color32::from_rgba_unmultiplied(37, 99, 235, 56),
+                selection_bg: Color32::from_rgba_unmultiplied(43, 95, 218, 56),
                 pdf_sheet_bg: Color32::WHITE,
                 close_hover_bg: Color32::from_rgba_unmultiplied(225, 29, 72, 24),
                 close_hover_fg: Color32::from_rgb(205, 28, 65),
@@ -92,8 +93,9 @@ impl AppTheme {
                 border: Color32::from_rgb(214, 204, 182),
                 divider: Color32::from_rgb(219, 210, 190),
                 text: Color32::from_rgb(46, 39, 30),
-                muted: Color32::from_rgb(118, 107, 90),
+                muted: Color32::from_rgb(103, 94, 78),
                 accent: Color32::from_rgb(46, 125, 91),
+                on_accent: Color32::WHITE,
                 link: Color32::from_rgb(35, 106, 76),
                 selection_bg: Color32::from_rgba_unmultiplied(46, 125, 91, 56),
                 pdf_sheet_bg: Color32::from_rgb(247, 241, 227),
@@ -104,7 +106,7 @@ impl AppTheme {
             AppTheme::Dark => ThemePalette {
                 // Linear Obsidian Slate: quiet low-glare theater surfaces with luminous sky accent.
                 top_bar_bg: Color32::from_rgb(22, 25, 31),
-                tab_bar_bg: Color32::from_rgb(15, 17, 22),
+                tab_bar_bg: Color32::from_rgb(18, 21, 28),
                 tab_active_bg: Color32::from_rgb(26, 30, 38),
                 tab_hover_bg: Color32::from_rgba_unmultiplied(255, 255, 255, 13),
                 status_bar_bg: Color32::from_rgb(18, 20, 26),
@@ -120,15 +122,16 @@ impl AppTheme {
                 segment_active: Color32::from_rgb(35, 40, 51),
                 control_bg: Color32::from_rgb(27, 31, 40),
                 hover_fill: Color32::from_rgba_unmultiplied(255, 255, 255, 16),
-                active_pill_bg: Color32::from_rgba_unmultiplied(56, 189, 248, 34),
+                active_pill_bg: Color32::from_rgba_unmultiplied(116, 187, 255, 34),
                 active_pill_text: Color32::from_rgb(125, 211, 252),
-                border: Color32::from_rgb(41, 47, 59),
+                border: Color32::from_rgb(54, 63, 79),
                 divider: Color32::from_rgb(42, 48, 60),
                 text: Color32::from_rgb(232, 236, 244),
-                muted: Color32::from_rgb(138, 148, 166),
-                accent: Color32::from_rgb(56, 189, 248),
+                muted: Color32::from_rgb(162, 174, 193),
+                accent: Color32::from_rgb(116, 187, 255),
+                on_accent: Color32::from_rgb(10, 26, 42),
                 link: Color32::from_rgb(104, 186, 255),
-                selection_bg: Color32::from_rgba_unmultiplied(56, 189, 248, 72),
+                selection_bg: Color32::from_rgba_unmultiplied(116, 187, 255, 72),
                 pdf_sheet_bg: Color32::from_rgb(28, 32, 40),
                 close_hover_bg: Color32::from_rgba_unmultiplied(244, 63, 94, 42),
                 close_hover_fg: Color32::from_rgb(251, 113, 133),
@@ -170,18 +173,18 @@ impl AppTheme {
         visuals.override_text_color = Some(pal.text);
         visuals.selection.bg_fill = pal.selection_bg;
         visuals.selection.stroke = Stroke::new(1.0, pal.accent);
+        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, pal.divider);
 
         // Crisp subtle native-feeling input & widget defaults (never harsh egui bevels)
         visuals.widgets.noninteractive.bg_fill = pal.control_bg;
         visuals.widgets.noninteractive.weak_bg_fill = pal.control_bg;
-        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, pal.border);
         visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, pal.text);
         visuals.widgets.noninteractive.corner_radius = CornerRadius::same(6);
 
         visuals.widgets.inactive.bg_fill = pal.control_bg;
         visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
         visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, pal.border);
-        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, pal.text);
+        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, pal.muted);
         visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
 
         visuals.widgets.hovered.bg_fill = pal.hover_fill;
@@ -198,7 +201,15 @@ impl AppTheme {
         visuals.widgets.active.corner_radius = CornerRadius::same(6);
         visuals.widgets.active.expansion = 0.0;
 
-        ctx.set_visuals(visuals);
+        // The OS theme arrives with the first winit frame, after app initialization.
+        // Pin egui to the same style as the painted shell even when Windows disagrees.
+        let target = if self.is_dark() {
+            egui::Theme::Dark
+        } else {
+            egui::Theme::Light
+        };
+        ctx.set_theme(target);
+        ctx.set_visuals_of(target, visuals);
 
         // Always-visible, easy-to-grab desktop scrollbars across all ScrollArea panels & text views
         for egui_theme in [egui::Theme::Light, egui::Theme::Dark] {
@@ -206,7 +217,8 @@ impl AppTheme {
                 style.spacing.button_padding = egui::vec2(8.0, 4.0);
                 style.spacing.item_spacing = egui::vec2(6.0, 6.0);
                 style.spacing.scroll.floating = false;
-                style.spacing.scroll.bar_width = 11.0;
+                style.spacing.scroll.foreground_color = true;
+                style.spacing.scroll.bar_width = 9.0;
                 style.spacing.scroll.floating_width = 10.0;
                 style.spacing.scroll.handle_min_length = 32.0;
                 style.spacing.scroll.bar_inner_margin = 2.0;
@@ -243,6 +255,7 @@ pub struct ThemePalette {
     pub text: Color32,
     pub muted: Color32,
     pub accent: Color32,
+    pub on_accent: Color32,
     pub link: Color32,
     pub selection_bg: Color32,
     pub pdf_sheet_bg: Color32,

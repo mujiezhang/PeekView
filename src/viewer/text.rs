@@ -78,6 +78,8 @@ fn scan_initial_lines(bytes: &[u8], start: usize, max_lines: usize) -> (Vec<u64>
     (offsets, pos, pos >= bytes.len())
 }
 
+const DEFAULT_TEXT_SIZE: f32 = 14.5;
+
 pub struct TextViewer {
     pub file_size: u64,
     pub encoding: DetectedEncoding,
@@ -129,7 +131,7 @@ impl TextViewer {
             has_rendered: false,
             word_wrap: true,
             show_line_numbers: true,
-            font_size: 14.5,
+            font_size: DEFAULT_TEXT_SIZE,
             backing: None,
             index: empty_idx,
             cancel_index,
@@ -271,8 +273,12 @@ impl TextViewer {
         self.font_size = (self.font_size + delta).clamp(10.0, 32.0);
     }
 
+    pub fn zoom_percent(&self) -> f32 {
+        self.font_size / DEFAULT_TEXT_SIZE * 100.0
+    }
+
     pub fn reset_font(&mut self) {
-        self.font_size = 14.5;
+        self.font_size = DEFAULT_TEXT_SIZE;
     }
 
     fn read_line(&self, line_idx: usize) -> String {
@@ -471,7 +477,7 @@ impl TextViewer {
     ) {
         let ctx = ui.ctx().clone();
         let pal = theme.palette();
-        if search.open {
+        if search.open || !self.last_query.is_empty() {
             self.trigger_search(search, &ctx);
         }
 

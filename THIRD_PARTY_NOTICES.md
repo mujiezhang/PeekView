@@ -17,9 +17,9 @@ PeekView is licensed under the MIT License (see `LICENSE`). It bundles or links 
 - `egui` / `eframe` — MIT OR Apache-2.0
 - `winit` — Apache-2.0
 - `vello_cpu` / `kurbo` / `skrifa` / `harfrust` — MIT OR Apache-2.0
-- `resvg` — MPL-2.0
+- `resvg` / `usvg` — MIT OR Apache-2.0
 - `image` / `gif` / `zune-jpeg` — MIT OR Apache-2.0
 - `pulldown-cmark` — MIT
 - `memmap2` / `memchr` / `crossbeam-channel` / `parking_lot` — MIT OR Apache-2.0
 - `encoding_rs` / `chardetng` — Apache-2.0 OR MIT / MPL-2.0
-- `rfd` / `arboard` / `serde` / `serde_json` / `windows-sys` — MIT OR Apache-2.0
+- `rfd` / `arboard` / `serde` / `serde_json` / `windows-sys` / `windows-core` — MIT OR Apache-2.0

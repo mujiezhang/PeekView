@@ -120,3 +120,9 @@ opt-level = 3
 
 [profile.release.package.tiny-skia]
 opt-level = 3
+
+# The Explorer handler ships beside the viewer, without linking its GUI dependencies.
+[workspace]
+members = ["thumbnails"]
+default-members = [".", "thumbnails"]
+resolver = "3"

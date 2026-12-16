@@ -1,5 +1,8 @@
 ﻿# Remove all per-user HKCU Explorer / Default Apps registration for PeekView.
 
+# Remove only thumbnail slots still owned by PeekView.
+& (Join-Path $PSScriptRoot 'thumbnails.ps1') -Remove
+
 $ErrorActionPreference = "SilentlyContinue"
 $progId = "PeekView.File"
 $exts = @(

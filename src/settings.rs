@@ -6,6 +6,9 @@ use crate::theme::AppTheme;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+pub const MIN_POPUP_WIDTH: f32 = 360.0;
+pub const MAX_POPUP_WIDTH: f32 = 920.0;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PeekViewSettings {
@@ -29,7 +32,9 @@ impl Default for PeekViewSettings {
 impl PeekViewSettings {
     pub fn settings_path() -> PathBuf {
         if let Ok(appdata) = std::env::var("APPDATA") {
-            PathBuf::from(appdata).join("PeekView").join("settings.json")
+            PathBuf::from(appdata)
+                .join("PeekView")
+                .join("settings.json")
         } else {
             PathBuf::from("peekview_settings.json")
         }
@@ -44,7 +49,9 @@ impl PeekViewSettings {
             return Self::default();
         };
         let mut s: Self = serde_json::from_str(&raw).unwrap_or_default();
-        s.translate_popup_width = s.translate_popup_width.clamp(490.0, 920.0);
+        s.translate_popup_width = s
+            .translate_popup_width
+            .clamp(MIN_POPUP_WIDTH, MAX_POPUP_WIDTH);
         s
     }
 
@@ -91,21 +98,19 @@ mod tests {
 
     #[test]
     fn roundtrip_theme_persistence() {
-        let dir = std::env::temp_dir().join(format!(
-            "peekview_settings_test_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("peekview_settings_test_{}", std::process::id()));
         let path = dir.join("settings.json");
 
         for theme in [AppTheme::Light, AppTheme::EyeCare, AppTheme::Dark] {
             let mut s = PeekViewSettings::default();
             s.set_app_theme(theme);
-            s.translate_popup_width = 520.0;
+            s.translate_popup_width = 410.0;
             s.save_to(&path);
 
             let loaded = PeekViewSettings::load_from(&path);
             assert_eq!(loaded.app_theme(), theme);
-            assert!((loaded.translate_popup_width - 520.0).abs() < 0.01);
+            assert!((loaded.translate_popup_width - 410.0).abs() < 0.01);
         }
 
         let _ = std::fs::remove_dir_all(&dir);

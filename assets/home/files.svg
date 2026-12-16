@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 352 246" width="352" height="246">
+  <title>PeekView 文件预览</title>
+  <defs>
+    <linearGradient id="paper" x2="0.9" y2="1"><stop stop-color="#fff"/><stop offset="1" stop-color="#edeeff"/></linearGradient>
+    <linearGradient id="sky" x1="0.1" x2="0.8" y2="1"><stop stop-color="#205ae3"/><stop offset="0.65" stop-color="#5899fc"/><stop offset="1" stop-color="#92d6ff"/></linearGradient>
+    <linearGradient id="rock" x1="0.55" x2="0.5" y2="1"><stop stop-color="#627cf1"/><stop offset="1" stop-color="#1b49c0"/></linearGradient>
+    <linearGradient id="table" x1="0" y1="0" x2="1" y2="0.9"><stop stop-color="#42d4b4"/><stop offset="1" stop-color="#0e9f8d"/></linearGradient>
+    <linearGradient id="coral" x2="0.8" y2="1"><stop stop-color="#ff8791"/><stop offset="1" stop-color="#f34b67"/></linearGradient>
+    <filter id="shadow" x="-40%" y="-40%" width="180%" height="200%"><feGaussianBlur stdDeviation="6"/></filter>
+    <clipPath id="image"><rect x="114" y="103" width="151" height="96" rx="7"/></clipPath>
+  </defs>
+  <g stroke="#7399ee" fill="none">
+    <ellipse cx="175" cy="126" rx="161" ry="63" transform="rotate(-19 175 126)" opacity=".35" stroke-dasharray="4 5"/>
+    <ellipse cx="175" cy="126" rx="140" ry="69" transform="rotate(24 175 126)" opacity=".2"/>
+  </g>
+  <g fill="#5186fc"><path d="M54 62Q63 62 64 49Q65 62 74 62Q65 62 64 75Q63 62 54 62Z"/><path d="M280 53Q285 53 286 45Q287 53 292 53Q287 53 286 61Q285 53 280 53Z"/><circle cx="61" cy="182" r="3.2"/><circle cx="314" cy="119" r="3.5" opacity=".6"/></g>
+  <g transform="rotate(-16 139 109)">
+    <rect x="81" y="42" width="113" height="146" rx="13" fill="#344d99" opacity=".18" filter="url(#shadow)"/>
+    <rect x="81" y="34" width="113" height="146" rx="12" fill="url(#paper)" stroke="#bdcdef"/>
+    <rect x="94" y="49" width="37" height="18" rx="4.5" fill="url(#coral)"/>
+    <path d="M101 62V53h3a2.5 2.5 0 0 1 0 5h-3m9 4v-9h2c5.2 0 5.2 9 0 9Zm10 0v-9h5m-5 4h4" fill="none" stroke="white" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.65"/>
+    <path d="M96 79H167" stroke="#637bac" stroke-width="5" stroke-linecap="round"/>
+    <path d="M96 91H177M96 100H172M96 109H167M96 118H154M96 147H174M96 156H162" stroke="#cedcf1" stroke-width="3.2" stroke-linecap="round"/>
+    <path d="M96 134H139" stroke="#ff93a3" stroke-width="4" stroke-linecap="round"/>
+  </g>
+  <g transform="rotate(12 215 103)">
+    <rect x="159" y="39" width="118" height="142" rx="12" fill="#253b88" opacity=".23" filter="url(#shadow)"/>
+    <rect x="159" y="31" width="118" height="142" rx="12" fill="url(#table)" stroke="#75e6cd"/>
+    <rect x="171" y="44" width="41" height="5" rx="2.5" fill="#e9fffb"/>
+    <circle cx="261" cy="46" r="2" fill="white"/><circle cx="254" cy="46" r="2" fill="white"/>
+    <rect x="171" y="59" width="94" height="90" rx="4" fill="white" opacity=".22"/>
+    <path d="M171 74H265M171 89H265M171 104H265M171 119H265M171 134H265M217 59V149M241 59V149M194 59V149" fill="none" stroke="white" stroke-opacity=".71" stroke-width="1.5"/>
+    <rect x="172" y="60" width="21" height="13" rx="2" fill="white" opacity=".67"/>
+  </g>
+  <g transform="rotate(-5 188 149)">
+    <rect x="107" y="104" width="165" height="112" rx="13" fill="#1b378c" opacity=".26" filter="url(#shadow)"/>
+    <rect x="107" y="96" width="165" height="110" rx="13" fill="url(#paper)" stroke="#b4ccfc"/>
+    <g clip-path="url(#image)">
+      <path fill="url(#sky)" d="M114 103H265V199H114Z"/>
+      <circle cx="225" cy="128" r="12" fill="#fff5d3"/>
+      <path d="M114 151L140 126L184 170L215 140L238 162L260 144L272 158V202H114Z" fill="#cce8ff"/>
+      <path d="M105 188L165 125L215 173L243 147L271 184V214H106Z" fill="url(#rock)"/>
+      <path d="M139 152L165 125L188 147L168 138L160 145L158 139Z" fill="#f7fcff"/>
+      <path d="M165 125L215 173L197 187L163 137Z" fill="#233eab" opacity=".45"/>
+      <path d="M114 165C158 186 182 195 223 168L266 143V205H114Z" fill="#183994"/>
+      <path d="M106 182C165 154 215 200 266 164V204H106Z" fill="#3766e1"/>
+      <path d="M114 187C186 180 191 208 265 171V208H114Z" fill="#183a9c"/>
+    </g>
+  </g>
+</svg>

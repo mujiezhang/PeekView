@@ -14,6 +14,7 @@
 
 use crate::file_kind::format_bytes;
 use crate::theme::AppTheme;
+use crate::ui_kit::{self, Icon};
 use crate::viewer::{ModifierWheel, SearchState};
 use crossbeam_channel::{Receiver, unbounded};
 use egui::{
@@ -32,7 +33,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const HEADER_HEIGHT: f32 = 28.0;
-const PREVIEW_BAR_H: f32 = 26.0;
+const PREVIEW_BAR_H: f32 = 30.0;
 const FILTER_BAR_H: f32 = 30.0;
 const SHEET_BAR_H: f32 = 30.0;
 const GUTTER_MIN_W: f32 = 54.0;
@@ -908,21 +909,35 @@ impl SpreadsheetViewer {
         ctx.request_repaint();
     }
 
+    pub fn active_row_count(&self) -> usize {
+        self.metas.get(self.active_sheet).map_or(0, |m| m.row_count)
+    }
+
     pub fn jump_to_row(&mut self, row_1based: usize, ctx: &Context) {
         self.ensure_view_fresh(self.active_sheet);
-        let vis_n = self.visible_row_count(self.active_sheet);
         let Some(meta) = self.metas.get(self.active_sheet) else {
             return;
         };
-        if vis_n == 0 {
+        // The input uses original row labels. A filtered-out row has no display
+        // coordinate, so jumping to its old index would select unrelated data.
+        let wanted_src = row_1based.saturating_sub(1);
+        if row_1based == 0 || wanted_src >= meta.row_count {
             return;
         }
-        let wanted_src = row_1based.saturating_sub(1).min(meta.row_count.saturating_sub(1));
-        let disp_idx = self
-            .sheet_views
-            .get(&self.active_sheet)
-            .and_then(|v| v.visible_rows.iter().position(|&sr| sr == wanted_src))
-            .unwrap_or_else(|| wanted_src.min(vis_n - 1));
+        let disp_idx = if self.has_active_sort_or_filter() {
+            let Some(idx) = self.sheet_views[&self.active_sheet]
+                .visible_rows
+                .iter()
+                .position(|&sr| sr == wanted_src)
+            else {
+                self.pending_toast = Some(format!("第 {row_1based} 行已被筛除，请先调整筛选条件"));
+                ctx.request_repaint();
+                return;
+            };
+            idx
+        } else {
+            wanted_src
+        };
         let mut y = 0.0f32;
         for di in 0..disp_idx {
             let sr = self.source_row_at(self.active_sheet, di).unwrap_or(di);
@@ -1178,7 +1193,7 @@ impl SpreadsheetViewer {
             self.scroll_x = self.target_scroll_x;
         }
 
-        if search.open
+        if (search.open || !self.last_search_query.is_empty())
             && (search.query != self.last_search_query
                 || search.case_sensitive != self.last_search_case
                 || self.last_search_sheet != Some(self.active_sheet))
@@ -1266,7 +1281,7 @@ impl SpreadsheetViewer {
             return;
         }
 
-        if search.open
+        if (search.open || !self.last_search_query.is_empty())
             && (search.query != self.last_search_query
                 || search.case_sensitive != self.last_search_case
                 || self.last_search_sheet != Some(self.active_sheet))
@@ -1329,28 +1344,53 @@ impl SpreadsheetViewer {
             preview_rect.min.y + 4.0..=preview_rect.max.y - 4.0,
             Stroke::new(1.0, pal.border),
         );
-        let val_rect = Rect::from_min_max(
+        let has_sort_or_filter = self.has_active_sort_or_filter();
+        let active_idx = self.active_sheet;
+        let mut val_rect = Rect::from_min_max(
             Pos2::new(ref_box.max.x + 10.0, preview_rect.min.y),
             Pos2::new(preview_rect.max.x - 10.0, preview_rect.max.y),
         );
-        ui.painter_at(val_rect).text(
-            Pos2::new(val_rect.min.x, val_rect.center().y),
-            Align2::LEFT_CENTER,
-            &preview_val,
-            FontId::proportional(12.0),
-            if self.sel_anchor.is_some() {
-                pal.text
+        // A collapsed filter still affects the rows. Keep it discoverable beside
+        // the preview without forcing the entire control strip to stay open.
+        if !self.show_filter_bar && has_sort_or_filter {
+            let mut actions = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(val_rect)
+                    .layout(egui::Layout::right_to_left(egui::Align::Center)),
+            );
+            let count = self.visible_row_count(active_idx);
+            let label = if val_rect.width() > 260.0 {
+                format!("排序与筛选 · {count} 行")
             } else {
-                pal.muted
-            },
-        );
+                "筛选".into()
+            };
+            let button = ui_kit::outlined_button(
+                &mut actions,
+                &pal,
+                Some(Icon::Filter),
+                &label,
+                true,
+                "已应用排序或筛选，点击展开",
+            );
+            val_rect.max.x = button.rect.left() - 8.0;
+            if button.clicked() {
+                self.toggle_filter_bar(&ctx);
+            }
+        }
+        let color = if self.sel_anchor.is_some() {
+            pal.text
+        } else {
+            pal.muted
+        };
+        if ui_kit::text_line(ui, val_rect, &preview_val, 12.0, color) {
+            ui.interact(val_rect, ui.scope_id().with("cell_preview"), Sense::hover())
+                .on_hover_text(&preview_val);
+        }
+        ui.allocate_rect(preview_rect, Sense::hover());
 
-        let _ = ui.allocate_rect(preview_rect, Sense::hover());
-
-        // 1.5 Optional Inline Filter & Sort Status Bar
+        // Reserve reset and close first, then fit the input to the actual pane.
         let mut top_after_bars = preview_rect.max.y;
-        let has_sort_or_filter = self.has_active_sort_or_filter();
-        if self.show_filter_bar || has_sort_or_filter {
+        if self.show_filter_bar {
             let filter_rect = Rect::from_min_size(
                 Pos2::new(full_rect.min.x, top_after_bars),
                 Vec2::new(full_rect.width(), FILTER_BAR_H),
@@ -1363,104 +1403,103 @@ impl SpreadsheetViewer {
                 Stroke::new(1.0, pal.border),
             );
 
-            let active_idx = self.active_sheet;
             let col_count = self.metas.get(active_idx).map(|m| m.col_count).unwrap_or(1);
             let total_rows_raw = self.metas.get(active_idx).map(|m| m.row_count).unwrap_or(0);
             let vis_n = self.visible_row_count(active_idx);
             let mut changed = false;
             let mut want_clear = false;
-            let mut want_close_bar = false;
 
-            ui.scope_builder(
-                egui::UiBuilder::new().max_rect(filter_rect.shrink2(Vec2::new(10.0, 2.0))),
-                |ui| {
-                    ui.horizontal_centered(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let view = self.sheet_views.entry(active_idx).or_default();
-
-                        ui.label(RichText::new("筛选列:").size(11.8).color(pal.muted));
-                        let sel_label = match view.filter_col {
-                            None => "全部列".to_string(),
-                            Some(c) => format!("列 {}", col_index_to_excel_name(c)),
-                        };
-                        egui::ComboBox::from_id_salt(("gc_filter_col", active_idx))
-                            .width(76.0)
-                            .selected_text(RichText::new(sel_label).size(11.6))
-                            .show_ui(ui, |ui| {
-                                if ui.selectable_label(view.filter_col.is_none(), "全部列").clicked()
-                                {
-                                    view.filter_col = None;
-                                    changed = true;
-                                }
-                                for c in 0..col_count.min(64) {
-                                    let lbl = format!("列 {}", col_index_to_excel_name(c));
-                                    if ui
-                                        .selectable_label(view.filter_col == Some(c), lbl)
-                                        .clicked()
-                                    {
-                                        view.filter_col = Some(c);
-                                        changed = true;
-                                    }
-                                }
-                            });
-
-                        Frame::NONE
-                            .fill(pal.surface_even)
-                            .stroke(Stroke::new(1.0, pal.border))
-                            .corner_radius(CornerRadius::same(5))
-                            .inner_margin(Margin::symmetric(6, 2))
-                            .show(ui, |ui| {
-                                let te = ui.add_sized(
-                                    [190.0, 18.0],
-                                    egui::TextEdit::singleline(&mut view.filter_text)
-                                        .frame(Frame::NONE)
-                                        .font(FontId::proportional(11.8))
-                                        .hint_text("输入关键词实时筛选行…"),
-                                );
-                                if te.changed() {
-                                    changed = true;
-                                }
-                            });
-
-                        ui.label(
-                            RichText::new(format!("显示 {} / {} 行", vis_n, total_rows_raw))
-                                .size(11.5)
-                                .color(pal.muted),
-                        );
-
-                        if let Some((sc, dir)) = view.sort_col {
-                            let arrow = if dir == SortDir::Asc { "▲" } else { "▼" };
-                            ui.label(
-                                RichText::new(format!(
-                                    "· 排序: 列 {} {}",
-                                    col_index_to_excel_name(sc),
-                                    arrow
-                                ))
-                                .size(11.6)
-                                .strong()
-                                .color(pal.accent),
-                            );
-                        }
-
-                        if has_sort_or_filter {
-                            if ui
-                                .small_button(RichText::new("重置排序/筛选").size(11.4))
-                                .clicked()
-                            {
-                                want_clear = true;
-                            }
-                        }
-
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if crate::ui_kit::close_circle_button(ui, &pal, 18.0, "收起筛选栏")
-                                .clicked()
-                            {
-                                want_close_bar = true;
-                            }
-                        });
-                    });
-                },
+            let row = filter_rect.shrink2(Vec2::new(6.0, 1.0));
+            let mut actions = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(row)
+                    .layout(egui::Layout::right_to_left(egui::Align::Center)),
             );
+            actions.spacing_mut().item_spacing.x = 4.0;
+            let want_close_bar =
+                ui_kit::close_circle_button(&mut actions, &pal, 22.0, "收起筛选栏并保留当前结果")
+                    .clicked();
+            if has_sort_or_filter {
+                want_clear = ui_kit::tool_button(
+                    &mut actions,
+                    &pal,
+                    Some(Icon::Refresh),
+                    (row.width() >= 450.0).then_some("重置"),
+                    false,
+                    false,
+                    "清除排序和筛选",
+                )
+                .clicked();
+            }
+            let mut controls = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(actions.available_rect_before_wrap())
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            controls.spacing_mut().item_spacing.x = 5.0;
+            let view = self.sheet_views.entry(active_idx).or_default();
+            let sel_label = view.filter_col.map_or_else(
+                || "全部列".to_string(),
+                |c| format!("列 {}", col_index_to_excel_name(c)),
+            );
+            egui::ComboBox::from_id_salt(("gc_filter_col", active_idx))
+                .width(76.0)
+                .truncate()
+                .selected_text(RichText::new(sel_label).size(11.6))
+                .show_ui(&mut controls, |ui| {
+                    changed |= ui
+                        .selectable_value(&mut view.filter_col, None, "全部列")
+                        .changed();
+                    // Virtualize the list so columns beyond BL can be picked without
+                    // allocating thousands of labels in large workbooks.
+                    let height = ui.spacing().interact_size.y;
+                    ScrollArea::vertical().max_height(180.0).show_rows(
+                        ui,
+                        height,
+                        col_count,
+                        |ui, range| {
+                            for c in range {
+                                let label = format!("列 {}", col_index_to_excel_name(c));
+                                changed |= ui
+                                    .selectable_value(&mut view.filter_col, Some(c), label)
+                                    .changed();
+                            }
+                        },
+                    );
+                });
+            let input_width = (controls.available_width() - 14.0).clamp(32.0, 196.0);
+            Frame::NONE
+                .fill(pal.surface_even)
+                .stroke(Stroke::new(1.0, pal.border))
+                .corner_radius(CornerRadius::same(5))
+                .inner_margin(Margin::symmetric(6, 2))
+                .show(&mut controls, |ui| {
+                    let hint = if input_width < 128.0 {
+                        "筛选"
+                    } else {
+                        "输入关键词筛选行"
+                    };
+                    changed |= ui
+                        .add_sized(
+                            [input_width, 18.0],
+                            egui::TextEdit::singleline(&mut view.filter_text)
+                                .frame(Frame::NONE)
+                                .font(FontId::proportional(12.0))
+                                .hint_text(hint),
+                        )
+                        .changed();
+                });
+            let mut status = format!("{vis_n} / {total_rows_raw} 行");
+            if let Some((sc, dir)) = view.sort_col {
+                let arrow = if dir == SortDir::Asc { "▲" } else { "▼" };
+                status.push_str(&format!("  ·  {} {arrow}", col_index_to_excel_name(sc)));
+            }
+            let room = controls.available_rect_before_wrap();
+            if room.width() >= 60.0 {
+                ui_kit::text_line(&controls, room, &status, 11.6, pal.muted);
+            }
+            controls.response().on_hover_text(status);
+            ui.allocate_rect(filter_rect, Sense::hover());
 
             if want_clear {
                 self.clear_sort_and_filter(&ctx);
@@ -1510,6 +1549,20 @@ impl SpreadsheetViewer {
             ui.scope_builder(
                 egui::UiBuilder::new().max_rect(bar_rect.shrink2(Vec2::new(8.0, 2.0))),
                 |ui| {
+                    // A normal 13 pt scrollbar would eat half the strip's height.
+                    // Overlay a thin handle and reveal the current sheet only when
+                    // switching sheets or resizing, so manual scrolling stays put.
+                    let scroll = &mut ui.spacing_mut().scroll;
+                    scroll.floating = true;
+                    scroll.bar_width = 5.0;
+                    scroll.floating_width = 2.0;
+                    let active_id = ui.scope_id().with(("sheet_visible", &self.path));
+                    let state = (self.active_sheet, bar_rect.width().round() as i32);
+                    let reveal = ui.data_mut(|data| {
+                        let previous = data.get_temp::<(usize, i32)>(active_id);
+                        data.insert_temp(active_id, state);
+                        previous != Some(state)
+                    });
                     ScrollArea::horizontal()
                         .id_salt(("gc_sheet_tabs", &self.path))
                         .auto_shrink([false, false])
@@ -1567,6 +1620,9 @@ impl SpreadsheetViewer {
                                             ],
                                             Stroke::new(if is_active { 2.4 } else { 1.6 }, uc),
                                         );
+                                    }
+                                    if is_active && reveal {
+                                        resp.scroll_to_me(None);
                                     }
                                     if resp.clicked() {
                                         switch_sheet_to = Some(idx);
@@ -2694,8 +2750,7 @@ mod tests {
         assert!(num);
     }
 
-    #[test]
-    fn spreadsheet_sort_filter_and_numeric_summary() {
+    fn sample_workbook() -> SpreadsheetViewer {
         let mut wb = Workbook::new();
         {
             let sheet = Arc::make_mut(&mut wb.sheets[0]);
@@ -2711,7 +2766,7 @@ mod tests {
         }
         let meta = build_sheet_meta(&wb.sheets[0], &wb);
         let (_tx, evt_rx) = unbounded();
-        let mut v = SpreadsheetViewer {
+        SpreadsheetViewer {
             path: PathBuf::from("test.xlsx"),
             file_size: 128,
             error: None,
@@ -2747,8 +2802,50 @@ mod tests {
             last_search_case: false,
             last_search_sheet: None,
             last_scroll_time: Instant::now(),
-        };
+        }
+    }
 
+    #[test]
+    fn compact_filter_can_fold_and_hidden_rows_do_not_redirect_jumps() {
+        let ctx = Context::default();
+        let mut viewer = sample_workbook();
+        let view = viewer.sheet_views.entry(0).or_default();
+        view.filter_text = "s2".to_string();
+        view.view_dirty = true;
+        viewer.toggle_filter_bar(&ctx);
+        viewer.jump_to_row(2, &ctx);
+        assert!(viewer.sel_anchor.is_none());
+        assert!(viewer.take_pending_toast().is_some());
+        viewer.jump_to_row(3, &ctx);
+        assert_eq!(viewer.sel_anchor.unwrap().row, 1);
+        let render = |v: &mut SpreadsheetViewer| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(220.0, 242.0))),
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                v.ui(
+                    ui,
+                    AppTheme::Dark,
+                    &mut SearchState::default(),
+                    ModifierWheel::default(),
+                );
+                assert!(ui.min_rect().width() <= 220.5);
+            })
+            .textures_delta
+            .clear();
+        };
+        render(&mut viewer);
+        assert_eq!(viewer.last_viewport.top(), PREVIEW_BAR_H + FILTER_BAR_H);
+        viewer.toggle_filter_bar(&ctx);
+        render(&mut viewer);
+        assert_eq!(viewer.last_viewport.top(), PREVIEW_BAR_H);
+        assert_eq!(viewer.visible_row_count(0), 2);
+    }
+
+    #[test]
+    fn spreadsheet_sort_filter_and_numeric_summary() {
+        let mut v = sample_workbook();
         // Numeric ascending sort on column B: header row 0 stays pinned; numbers 10, 20, 30; blank row 4 last
         let sv = v.sheet_views.entry(0).or_default();
         sv.sort_col = Some((1, SortDir::Asc));

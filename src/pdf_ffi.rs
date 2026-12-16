@@ -145,6 +145,7 @@ pub struct PdfTextLine {
 /// while releasing immediately before Rust-side post-processing.
 pub struct PdfiumLib {
     _lib: Library,
+    destroy: unsafe extern "C" fn(),
     api_lock: Mutex<()>,
     f_load_mem_doc: FnLoadMemDocument,
     f_close_doc: FnCloseDocument,
@@ -172,6 +173,14 @@ pub struct PdfiumLib {
     f_bm_get_action: Option<FnBookmarkGetAction>,
     f_action_get_dest: Option<FnActionGetDest>,
     f_dest_get_page_index: Option<FnDestGetDestPageIndex>,
+}
+
+// Explorer can unload and later reload its thumbnail DLL in the same process.
+// Only the last Arc can run this destructor, after all documents have closed.
+impl Drop for PdfiumLib {
+    fn drop(&mut self) {
+        unsafe { (self.destroy)() };
+    }
 }
 
 static PDFIUM_SINGLETON: OnceLock<Result<Arc<PdfiumLib>, String>> = OnceLock::new();
@@ -225,8 +234,11 @@ impl PdfiumLib {
             }
         }
 
-        let lib = loaded.ok_or(last_err)?;
+        Self::from_library(loaded.ok_or(last_err)?)
+    }
 
+    // The shell host must load PDFium from the registered DLL's directory only.
+    pub(crate) fn from_library(lib: Library) -> Result<Self, String> {
         unsafe {
             let load_sym = |name: &[u8]| -> Result<*const c_void, String> {
                 let sym: Symbol<*const c_void> = lib
@@ -308,10 +320,14 @@ impl PdfiumLib {
                 .ok()
                 .map(|s| *s);
 
+            let destroy = *lib
+                .get::<unsafe extern "C" fn()>(b"FPDF_DestroyLibrary\0")
+                .map_err(|e| format!("PDFium 缺少 FPDF_DestroyLibrary: {e}"))?;
             f_init();
 
             Ok(Self {
                 _lib: lib,
+                destroy,
                 api_lock: Mutex::new(()),
                 f_load_mem_doc,
                 f_close_doc,
@@ -361,7 +377,20 @@ impl PdfiumLib {
             }
         };
 
+        self.open_backing(backing, usize::MAX)
+    }
+
+    // Explorer supplies a stream, not a file path. A thumbnail only needs the
+    // first page, so do not enumerate the rest of a potentially large document.
+    pub(crate) fn open_backing(
+        self: &Arc<Self>,
+        backing: PdfBacking,
+        page_limit: usize,
+    ) -> Result<PdfDocument, String> {
         let slice = backing.as_slice();
+        if slice.is_empty() || slice.len() > i32::MAX as usize {
+            return Err("无效的 PDF 文件长度".into());
+        }
         let (doc, page_sizes) = {
             let _guard = self.api_lock.lock();
             let doc = unsafe {
@@ -375,7 +404,7 @@ impl PdfiumLib {
                 return Err("PDFium 无法解析该 PDF（可能已损坏或受密码保护）".to_string());
             }
 
-            let page_count = unsafe { (self.f_get_page_count)(doc) }.max(0) as usize;
+            let page_count = (unsafe { (self.f_get_page_count)(doc) }.max(0) as usize).min(page_limit);
             let mut page_sizes = Vec::with_capacity(page_count);
             for i in 0..page_count {
                 let mut sz = FsSizeF::default();
@@ -399,7 +428,7 @@ impl PdfiumLib {
     }
 }
 
-enum PdfBacking {
+pub(crate) enum PdfBacking {
     Mmap(Mmap),
     Vec(Vec<u8>),
 }

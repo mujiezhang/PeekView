@@ -15,6 +15,7 @@ mod office_bridge;
 mod pdf_ffi;
 mod perf;
 mod settings;
+mod svg_fonts;
 mod theme;
 mod translator;
 mod ui_kit;

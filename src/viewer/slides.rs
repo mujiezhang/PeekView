@@ -1513,7 +1513,7 @@ impl SlidesViewer {
             self.pan = self.target_pan;
         }
 
-        if search.open {
+        if search.open || !self.last_search_query.is_empty() {
             self.trigger_search(search, ctx);
         }
 
@@ -1670,7 +1670,9 @@ impl SlidesViewer {
         }
 
         // Collapsible left rendered-thumbnail sidebar (`Ctrl+B`)
-        if self.show_sidebar && self.slide_count > 1 {
+        // Hide the rail temporarily when there is no room for a readable canvas.
+        let rail_max = (ui.available_width() * 0.35).min(280.0);
+        if self.show_sidebar && self.slide_count > 1 && rail_max >= 148.0 {
             let mut jump_to: Option<usize> = None;
             let mut need_thumbs: Vec<usize> = Vec::new();
             let aspect = (self.slide_h_pt / self.slide_w_pt.max(1.0)).clamp(0.35, 1.5);
@@ -1678,7 +1680,7 @@ impl SlidesViewer {
             egui::Panel::left(("deck_sidebar", &self.path))
                 .resizable(true)
                 .default_size(196.0)
-                .size_range(148.0..=280.0)
+                .size_range(148.0..=rail_max)
                 .frame(
                     Frame::NONE
                         .fill(pal.sidebar_bg)
@@ -1805,7 +1807,7 @@ impl SlidesViewer {
             egui::Panel::bottom(("deck_notes_panel", &self.path))
                 .resizable(true)
                 .default_size(120.0)
-                .size_range(72.0..=280.0)
+                .size_range(72.0..=(ui.available_height() * 0.45).clamp(72.0, 280.0))
                 .frame(
                     Frame::NONE
                         .fill(pal.sidebar_bg)

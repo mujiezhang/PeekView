@@ -15,9 +15,10 @@ use crate::ui_kit;
 use crate::viewer::{ModifierWheel, SearchState};
 use crossbeam_channel::{Receiver, Sender, select_biased, unbounded};
 use egui::{
-    Align, Color32, ColorImage, Context, CornerRadius, CursorIcon, FontId, Frame, Margin, Pos2,
+    Align2, Color32, ColorImage, Context, CornerRadius, CursorIcon, FontId, Frame, Margin, Pos2,
     Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, Vec2,
 };
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -37,6 +38,19 @@ const MAX_PDF_ZOOM: f32 = 133.3334; // 10,000% at 96 DPI (96/72 * 100)
 const THUMB_WIDTH_PX: u32 = 170;
 const MAX_TEX_UPLOADS_PER_FRAME: usize = 2;
 const MAX_THUMB_UPLOADS_PER_FRAME: usize = 4;
+
+// Adaptive sidebar sizing & virtualized row geometry constants.
+// Ensures main PDF canvas stays readable at 520x360 min window and ~220pt split panes.
+const SIDEBAR_MIN_MAIN_CANVAS_W: f32 = 220.0;
+const SIDEBAR_COMPACT_MIN_W: f32 = 116.0;
+const SIDEBAR_AUTO_COLLAPSE_PANE_W: f32 = 340.0;
+const SIDEBAR_DEFAULT_WIDE_W: f32 = 196.0;
+const SIDEBAR_MAX_W: f32 = 320.0;
+const THUMB_ROW_GAP: f32 = 6.0;
+const THUMB_SLOT_CHROME_H: f32 = 30.0;
+const OUTLINE_ROW_H: f32 = 26.0;
+const OUTLINE_ROW_GAP: f32 = 2.0;
+const SIDEBAR_MANUAL_SCROLL_COOLDOWN: Duration = Duration::from_millis(1200);
 
 #[inline]
 fn crisp_mipmap_tex_options() -> TextureOptions {
@@ -69,6 +83,436 @@ pub enum PdfFitMode {
 pub enum SidebarTab {
     Thumbnails,
     Outline,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SidebarLayoutPlan {
+    /// Narrow/split pane (~220..339pt): auto-collapsed temporarily without mutating `show_sidebar`.
+    AutoCollapsed,
+    Expanded {
+        min_w: f32,
+        default_w: f32,
+        max_w: f32,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SidebarHeaderStyle {
+    WithCounts,
+    ShortLabels,
+    IconsOnly,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SidebarFollowKind {
+    Passive,  // Main-viewport scroll: respects manual sidebar browsing & hover
+    Explicit, // Toolbar jump, search hit, tab switch, file open, locate button
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SidebarFollowRequest {
+    page: usize,
+    kind: SidebarFollowKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActiveRowPosition {
+    Visible,
+    Above,
+    Below,
+}
+
+#[derive(Clone, Debug, Default)]
+struct SidebarScrollTracker {
+    offset_y: f32,
+    viewport_h: f32,
+    last_row_stride: f32,
+    initialized: bool,
+    /// True once the user manually scrolls the active page/section out of the sidebar viewport.
+    detached: bool,
+    last_manual_scroll: Option<Instant>,
+}
+
+impl SidebarScrollTracker {
+    fn reset_detach(&mut self) {
+        self.detached = false;
+        self.last_manual_scroll = None;
+    }
+
+    /// Compute `(programmatic_offset_y, active_pos, show_locate_bar)` for the current frame.
+    #[allow(clippy::too_many_arguments)]
+    fn plan_frame(
+        &self,
+        follow_kind: Option<SidebarFollowKind>,
+        follow_rows: Option<(usize, usize)>,
+        current_rows: Option<(usize, usize)>,
+        row_h: f32,
+        row_stride: f32,
+        total_rows: usize,
+        body_h: f32,
+        sidebar_hovered: bool,
+        now: Instant,
+    ) -> (Option<f32>, ActiveRowPosition, bool) {
+        let prev_offset = if self.initialized { self.offset_y } else { 0.0 };
+        let prev_view_h = if self.initialized && self.viewport_h > 1.0 {
+            self.viewport_h
+        } else {
+            body_h
+        };
+        let in_cooldown = self
+            .last_manual_scroll
+            .is_some_and(|t| now.duration_since(t) < SIDEBAR_MANUAL_SCROLL_COOLDOWN);
+        let programmatic_offset = decide_sidebar_follow_offset(
+            follow_kind,
+            follow_rows,
+            row_h,
+            row_stride,
+            total_rows,
+            prev_offset,
+            prev_view_h,
+            self.detached,
+            sidebar_hovered,
+            in_cooldown,
+        );
+        let active_pos =
+            classify_active_row_position(current_rows, row_h, row_stride, prev_offset, prev_view_h);
+        let explicit = follow_kind == Some(SidebarFollowKind::Explicit);
+        let show_locate = self.initialized
+            && self.detached
+            && !explicit
+            && programmatic_offset.is_none()
+            && active_pos != ActiveRowPosition::Visible;
+        (programmatic_offset, active_pos, show_locate)
+    }
+
+    /// Update scroll state after `ScrollArea::show_rows`, distinguishing manual scrolling from resizes.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_frame(
+        &mut self,
+        active_rows: Option<(usize, usize)>,
+        row_h: f32,
+        row_stride: f32,
+        new_offset_y: f32,
+        new_viewport_h: f32,
+        was_programmatic: bool,
+        explicit_follow: bool,
+        now: Instant,
+    ) {
+        if explicit_follow {
+            self.reset_detach();
+        } else if self.initialized
+            && !was_programmatic
+            && (self.last_row_stride - row_stride).abs() <= 0.5
+            && (self.viewport_h - new_viewport_h).abs() <= 1.0
+            && (new_offset_y - self.offset_y).abs() > 0.75
+        {
+            self.last_manual_scroll = Some(now);
+            let pos = classify_active_row_position(
+                active_rows,
+                row_h,
+                row_stride,
+                new_offset_y,
+                new_viewport_h,
+            );
+            self.detached = pos != ActiveRowPosition::Visible;
+        }
+        self.offset_y = new_offset_y;
+        self.viewport_h = new_viewport_h;
+        self.last_row_stride = row_stride;
+        self.initialized = true;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct OutlineRowMetrics {
+    indent: f32,
+    title_x: f32,
+    title_max_w: f32,
+    page_right_x: f32,
+}
+
+/// Compute adaptive sidebar panel bounds so the main PDF canvas stays readable at 520x360 and ~220pt split.
+fn compute_sidebar_layout(pane_width: f32) -> SidebarLayoutPlan {
+    if !pane_width.is_finite() || pane_width < SIDEBAR_AUTO_COLLAPSE_PANE_W {
+        return SidebarLayoutPlan::AutoCollapsed;
+    }
+    let max_w = (pane_width - SIDEBAR_MIN_MAIN_CANVAS_W)
+        .min(pane_width * if pane_width < 660.0 { 0.33 } else { 0.42 })
+        .clamp(SIDEBAR_COMPACT_MIN_W, SIDEBAR_MAX_W);
+    let min_w = if pane_width >= 720.0 {
+        136.0
+    } else {
+        SIDEBAR_COMPACT_MIN_W
+    }
+    .min(max_w);
+    let default_w = if pane_width >= 760.0 {
+        SIDEBAR_DEFAULT_WIDE_W
+    } else {
+        pane_width * 0.31
+    }
+    .clamp(min_w, max_w);
+    SidebarLayoutPlan::Expanded {
+        min_w,
+        default_w,
+        max_w,
+    }
+}
+
+fn select_sidebar_header_style(
+    avail_w: f32,
+    with_counts_w: f32,
+    short_labels_w: f32,
+) -> SidebarHeaderStyle {
+    if with_counts_w <= avail_w {
+        SidebarHeaderStyle::WithCounts
+    } else if short_labels_w <= avail_w {
+        SidebarHeaderStyle::ShortLabels
+    } else {
+        SidebarHeaderStyle::IconsOnly
+    }
+}
+
+/// Inclusive active page span (SinglePage -> `(p, p)`, TwoPageSpread -> `(base, base+1)`).
+fn active_page_span(
+    current_page: usize,
+    layout: PdfPageLayout,
+    total_pages: usize,
+) -> Option<(usize, usize)> {
+    if total_pages == 0 {
+        return None;
+    }
+    let cur = current_page.min(total_pages - 1);
+    match layout {
+        PdfPageLayout::SinglePage => Some((cur, cur)),
+        PdfPageLayout::TwoPageSpread => {
+            let base = (cur / 2) * 2;
+            Some((base, (base + 1).min(total_pages - 1)))
+        }
+    }
+}
+
+/// Resolve active outline entry: clicked item on current spread -> first match on page/spread -> enclosing section.
+fn resolve_active_outline_index(
+    outline: &[PdfOutlineItem],
+    current_page: usize,
+    layout: PdfPageLayout,
+    total_pages: usize,
+    selected_outline_idx: Option<usize>,
+) -> Option<usize> {
+    if outline.is_empty() || total_pages == 0 {
+        return None;
+    }
+    let (span_start, span_end) = active_page_span(current_page, layout, total_pages)?;
+    let cur = current_page.min(total_pages - 1);
+    if let Some(sel) = selected_outline_idx
+        && outline
+            .get(sel)
+            .is_some_and(|it| it.page_index >= span_start && it.page_index <= span_end)
+    {
+        return Some(sel);
+    }
+    if let Some(idx) = outline.iter().position(|it| it.page_index == cur) {
+        return Some(idx);
+    }
+    if span_start != span_end
+        && let Some(idx) = outline
+            .iter()
+            .position(|it| it.page_index >= span_start && it.page_index <= span_end)
+    {
+        return Some(idx);
+    }
+    let mut best: Option<(usize, usize)> = None;
+    for (idx, it) in outline.iter().enumerate() {
+        if it.page_index < span_start && best.map(|(bp, _)| it.page_index >= bp).unwrap_or(true) {
+            best = Some((it.page_index, idx));
+        }
+    }
+    best.map(|(_, idx)| idx)
+}
+
+/// Normalize embedded newlines/tabs in PDF bookmark titles into single-line display text.
+fn normalize_outline_title(raw: &str) -> Cow<'_, str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Cow::Borrowed("未命名书签");
+    }
+    if !trimmed
+        .chars()
+        .any(|c| c.is_control() || (c.is_whitespace() && c != ' '))
+        && !trimmed.contains("  ")
+    {
+        return Cow::Borrowed(trimmed);
+    }
+    let cleaned = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.is_empty() {
+        Cow::Borrowed("未命名书签")
+    } else {
+        Cow::Owned(cleaned)
+    }
+}
+
+/// Reserve right page-number column first so long titles never push page numbers off-screen.
+fn compute_outline_row_metrics(row_w: f32, depth: usize, page_num_w: f32) -> OutlineRowMetrics {
+    let left_pad = if row_w < 135.0 { 7.0 } else { 9.0 };
+    let right_pad = 6.0;
+    let indent_step = if row_w < 135.0 {
+        6.0
+    } else if row_w < 175.0 {
+        8.5
+    } else {
+        11.0
+    };
+    let indent = (depth.min(4) as f32 * indent_step).min((row_w * 0.26).max(0.0));
+    let title_x = left_pad + indent;
+    let title_max_w = (row_w - title_x - (page_num_w.max(12.0) + 6.0 + right_pad)).max(16.0);
+    OutlineRowMetrics {
+        indent,
+        title_x,
+        title_max_w,
+        page_right_x: (row_w - right_pad).max(title_x + 16.0),
+    }
+}
+
+#[inline]
+fn row_span_bounds(first_row: usize, last_row: usize, row_h: f32, row_stride: f32) -> (f32, f32) {
+    (
+        first_row as f32 * row_stride,
+        last_row as f32 * row_stride + row_h,
+    )
+}
+
+fn classify_active_row_position(
+    active_rows: Option<(usize, usize)>,
+    row_h: f32,
+    row_stride: f32,
+    offset_y: f32,
+    viewport_h: f32,
+) -> ActiveRowPosition {
+    let Some((first_row, last_row)) = active_rows else {
+        return ActiveRowPosition::Visible;
+    };
+    if viewport_h <= 1.0 || row_h <= 0.0 || row_stride <= 0.0 {
+        return ActiveRowPosition::Visible;
+    }
+    let (top, bottom) = row_span_bounds(first_row, last_row, row_h, row_stride);
+    if bottom <= offset_y + 2.0 {
+        ActiveRowPosition::Above
+    } else if top >= offset_y + viewport_h - 2.0 {
+        ActiveRowPosition::Below
+    } else {
+        ActiveRowPosition::Visible
+    }
+}
+
+/// Decide sidebar scroll adjustment without overriding manual browsing or jittering visible rows.
+#[allow(clippy::too_many_arguments)]
+fn decide_sidebar_follow_offset(
+    req: Option<SidebarFollowKind>,
+    active_rows: Option<(usize, usize)>,
+    row_h: f32,
+    row_stride: f32,
+    total_rows: usize,
+    current_offset_y: f32,
+    viewport_h: f32,
+    detached: bool,
+    sidebar_hovered: bool,
+    in_manual_cooldown: bool,
+) -> Option<f32> {
+    let kind = req?;
+    let (first_row, last_row) = active_rows?;
+    if total_rows == 0 || viewport_h <= 1.0 || row_h <= 0.0 || row_stride <= 0.0 {
+        return None;
+    }
+    if kind == SidebarFollowKind::Passive && (detached || sidebar_hovered || in_manual_cooldown) {
+        return None;
+    }
+    let max_offset =
+        (total_rows as f32 * row_stride - (row_stride - row_h).max(0.0) - viewport_h).max(0.0);
+    let (top, bottom) = row_span_bounds(first_row, last_row, row_h, row_stride);
+    let already_visible = if bottom - top >= viewport_h {
+        top >= current_offset_y - 2.0 && top <= current_offset_y + viewport_h * 0.5
+    } else {
+        top >= current_offset_y - 1.0 && bottom <= current_offset_y + viewport_h + 1.0
+    };
+    if already_visible {
+        return None;
+    }
+    let target = match kind {
+        SidebarFollowKind::Explicit => top - viewport_h * 0.35,
+        SidebarFollowKind::Passive => {
+            let pad = (viewport_h * 0.12).clamp(8.0, 28.0);
+            if top < current_offset_y {
+                if current_offset_y - top > viewport_h * 1.5 {
+                    top - viewport_h * 0.35
+                } else {
+                    top - pad
+                }
+            } else if bottom - (current_offset_y + viewport_h) > viewport_h * 1.5 {
+                top - viewport_h * 0.35
+            } else {
+                (bottom - viewport_h + pad).min(top)
+            }
+        }
+    }
+    .clamp(0.0, max_offset);
+    ((target - current_offset_y).abs() > 0.5).then_some(target)
+}
+
+/// Compact bottom button shown only while detached from the active page/section to re-center in one click.
+fn draw_sidebar_locate_pill(
+    ui: &mut Ui,
+    pal: &crate::theme::ThemePalette,
+    pos: ActiveRowPosition,
+    cur_page_1based: usize,
+    is_outline: bool,
+) -> bool {
+    let arrow = match pos {
+        ActiveRowPosition::Above => "↑",
+        ActiveRowPosition::Below => "↓",
+        ActiveRowPosition::Visible => return false,
+    };
+    let avail_w = ui.available_width();
+    let label = if avail_w >= 142.0 {
+        if is_outline {
+            format!("{arrow} 定位当前章节")
+        } else {
+            format!("{arrow} 回到第 {cur_page_1based} 页")
+        }
+    } else {
+        format!("{arrow} 第 {cur_page_1based} 页")
+    };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(avail_w, 24.0), Sense::click());
+    if resp.hovered() {
+        ui.set_cursor_icon(CursorIcon::PointingHand);
+    }
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let border = if resp.hovered() {
+            pal.accent
+        } else {
+            pal.accent.linear_multiply(0.45)
+        };
+        p.rect_filled(rect, CornerRadius::same(6), pal.active_pill_bg);
+        p.rect_stroke(
+            rect,
+            CornerRadius::same(6),
+            Stroke::new(1.0, border),
+            StrokeKind::Inside,
+        );
+        p.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(11.5),
+            pal.active_pill_text,
+        );
+    }
+    ui_kit::focus_ring(ui, &resp, pal);
+    let clicked = resp.clicked();
+    let _ = resp.on_hover_text(format!(
+        "定位到当前阅读页（第 {cur_page_1based} 页）并恢复自动跟随"
+    ));
+    clicked
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -747,7 +1191,10 @@ pub struct PdfViewer {
     thumb_textures: HashMap<usize, (TextureHandle, u8, u64)>,
     thumb_lru: VecDeque<usize>,
     in_flight_thumbs: HashSet<usize>,
-    sidebar_follow_page: Option<usize>,
+    sidebar_follow: Option<SidebarFollowRequest>,
+    thumb_scroll: SidebarScrollTracker,
+    outline_scroll: SidebarScrollTracker,
+    selected_outline_idx: Option<usize>,
 
     // Rotation, page layout (Single vs Two-Page Spread), and reading tint
     pub page_layout: PdfPageLayout,
@@ -907,7 +1354,10 @@ impl PdfViewer {
             thumb_textures: HashMap::new(),
             thumb_lru: VecDeque::new(),
             in_flight_thumbs: HashSet::new(),
-            sidebar_follow_page: None,
+            sidebar_follow: None,
+            thumb_scroll: SidebarScrollTracker::default(),
+            outline_scroll: SidebarScrollTracker::default(),
+            selected_outline_idx: None,
             page_layout: PdfPageLayout::SinglePage,
             rotation_quarters: 0,
             color_mode,
@@ -957,6 +1407,12 @@ impl PdfViewer {
         self.current_gen = next;
         self.active_gen.store(next, Ordering::Release);
         self.bump_view_epoch();
+        let sid = self.current_search_id.wrapping_add(1);
+        self.current_search_id = sid;
+        self.active_search.store(sid, Ordering::Release);
+        self.search_hits.clear();
+        self.active_hit_idx = 0;
+        self.last_search_query.clear();
         let _ = self.cmd_tx.send(PdfCommand::CloseDoc);
     }
 
@@ -990,10 +1446,20 @@ impl PdfViewer {
         self.current_page = 0;
         self.page_jump_input = "1".to_string();
         self.sidebar_user_toggled = false;
-        self.sidebar_follow_page = Some(0);
+        self.sidebar_follow = Some(SidebarFollowRequest {
+            page: 0,
+            kind: SidebarFollowKind::Explicit,
+        });
+        self.thumb_scroll = SidebarScrollTracker::default();
+        self.outline_scroll = SidebarScrollTracker::default();
+        self.selected_outline_idx = None;
         self.sel_anchor = None;
         self.sel_focus = None;
+        let sid = self.current_search_id.wrapping_add(1);
+        self.current_search_id = sid;
+        self.active_search.store(sid, Ordering::Release);
         self.search_hits.clear();
+        self.active_hit_idx = 0;
         self.last_search_query.clear();
 
         let initial_w = if self.last_viewport_rect.width() > 200.0 {
@@ -1015,6 +1481,12 @@ impl PdfViewer {
     pub fn toggle_sidebar(&mut self, ctx: &Context) {
         self.show_sidebar = !self.show_sidebar;
         self.sidebar_user_toggled = true;
+        if self.show_sidebar {
+            self.sidebar_follow = Some(SidebarFollowRequest {
+                page: self.current_page,
+                kind: SidebarFollowKind::Explicit,
+            });
+        }
         ctx.request_repaint();
     }
 
@@ -1193,6 +1665,30 @@ impl PdfViewer {
     }
 
     pub fn jump_to_page(&mut self, page_1based: usize, ctx: &Context) {
+        self.jump_to_page_internal(page_1based, ctx, Some(SidebarFollowKind::Explicit), None);
+    }
+
+    fn jump_to_page_from_sidebar(
+        &mut self,
+        page_0based: usize,
+        outline_idx: Option<usize>,
+        ctx: &Context,
+    ) {
+        // Clicking an item already visible in the sidebar must NOT yank sidebar scroll position.
+        self.thumb_scroll.detached = false;
+        self.thumb_scroll.last_manual_scroll = None;
+        self.outline_scroll.detached = false;
+        self.outline_scroll.last_manual_scroll = None;
+        self.jump_to_page_internal(page_0based.saturating_add(1), ctx, None, outline_idx);
+    }
+
+    fn jump_to_page_internal(
+        &mut self,
+        page_1based: usize,
+        ctx: &Context,
+        follow_kind: Option<SidebarFollowKind>,
+        outline_idx: Option<usize>,
+    ) {
         if self.page_sizes.is_empty() {
             return;
         }
@@ -1202,7 +1698,10 @@ impl PdfViewer {
         self.scroll_y = y;
         self.current_page = p;
         self.page_jump_input = (p + 1).to_string();
-        self.sidebar_follow_page = Some(p);
+        self.selected_outline_idx = outline_idx;
+        if let Some(kind) = follow_kind {
+            self.sidebar_follow = Some(SidebarFollowRequest { page: p, kind });
+        }
         ctx.request_repaint();
     }
 
@@ -1266,7 +1765,31 @@ impl PdfViewer {
         if out.is_empty() { None } else { Some(out) }
     }
 
+    fn clear_search(&mut self, search: &mut SearchState, ctx: &Context) {
+        self.last_search_query.clear();
+        self.search_hits.clear();
+        self.active_hit_idx = 0;
+
+        let sid = self.current_search_id.wrapping_add(1);
+        self.current_search_id = sid;
+        self.active_search.store(sid, Ordering::Release);
+
+        search.reset_results();
+        ctx.request_repaint();
+    }
+
     pub fn trigger_search(&mut self, search: &mut SearchState, ctx: &Context) {
+        if !search.open {
+            if !self.last_search_query.is_empty()
+                || !self.search_hits.is_empty()
+                || search.searching
+                || search.total_matches != 0
+                || search.current_match != 0
+            {
+                self.clear_search(search, ctx);
+            }
+            return;
+        }
         if search.query == self.last_search_query && search.case_sensitive == self.last_search_case
         {
             return;
@@ -1282,6 +1805,7 @@ impl PdfViewer {
 
         if search.query.is_empty() || self.page_sizes.is_empty() {
             search.reset_results();
+            ctx.request_repaint();
             return;
         }
 
@@ -1329,7 +1853,11 @@ impl PdfViewer {
         }
         let max_y = self.max_scroll_y(self.target_zoom);
         self.target_scroll_y = y.clamp(0.0, max_y);
-        self.sidebar_follow_page = Some(hit.page);
+        self.selected_outline_idx = None;
+        self.sidebar_follow = Some(SidebarFollowRequest {
+            page: hit.page,
+            kind: SidebarFollowKind::Explicit,
+        });
         ctx.request_repaint();
     }
 
@@ -1450,6 +1978,16 @@ impl PdfViewer {
         let mut page_uploads = 0usize;
         let mut thumb_uploads = 0usize;
 
+        // If search was closed before this poll tick, cancel stale worker batches immediately so
+        // late SearchProgress events cannot repopulate highlights or jump the viewport.
+        if !search.open
+            && (!self.last_search_query.is_empty()
+                || !self.search_hits.is_empty()
+                || search.searching)
+        {
+            self.clear_search(search, ctx);
+        }
+
         while let Ok(evt) = self.evt_rx.try_recv() {
             match evt {
                 PdfEvent::DocOpened {
@@ -1463,6 +2001,9 @@ impl PdfViewer {
                     let multi_page = page_sizes.len() > 1;
                     self.page_sizes = page_sizes;
                     self.outline = outline;
+                    self.thumb_scroll = SidebarScrollTracker::default();
+                    self.outline_scroll = SidebarScrollTracker::default();
+                    self.selected_outline_idx = None;
                     if !self.sidebar_user_toggled {
                         self.show_sidebar = multi_page;
                     }
@@ -1618,7 +2159,11 @@ impl PdfViewer {
                     hits,
                     done,
                 } => {
-                    if gen_id == self.current_gen && search_id == self.current_search_id {
+                    if gen_id == self.current_gen
+                        && search_id == self.current_search_id
+                        && search.open
+                        && !search.query.is_empty()
+                    {
                         let was_empty = self.search_hits.is_empty();
                         self.search_hits.extend(hits);
                         search.total_matches = self.search_hits.len();
@@ -1953,72 +2498,151 @@ impl PdfViewer {
     }
 
     fn draw_sidebar(&mut self, ui: &mut Ui, theme: AppTheme) {
+        let SidebarLayoutPlan::Expanded {
+            min_w,
+            default_w,
+            max_w,
+        } = compute_sidebar_layout(ui.available_width())
+        else {
+            // Temporarily collapse in narrow/split panes (~220..339pt) without mutating `show_sidebar`.
+            return;
+        };
+
         let ctx = ui.ctx().clone();
         let pal = theme.palette();
-        let bg = pal.sidebar_bg;
-        let border = pal.border;
-        let active_ring = pal.accent;
-        let card_bg = pal.pdf_sheet_bg;
-        let dark_mode = theme.is_dark();
+        let pane_id = ui.scope_id();
+        let margin_x: i8 = if max_w < 148.0 { 6 } else { 8 };
+        let now = Instant::now();
 
-        let mut jump_target: Option<usize> = None;
+        let mut jump_target: Option<(usize, Option<usize>)> = None;
+        let mut locate_clicked = false;
+        let mut switch_to_thumbnails = false;
 
-        egui::Panel::left("pdf_preview_sidebar")
+        egui::Panel::left(("pdf_preview_sidebar", pane_id))
             .resizable(true)
-            .default_size(196.0)
-            .size_range(148.0..=320.0)
+            .default_size(default_w)
+            .size_range(min_w..=max_w)
             .frame(
                 Frame::NONE
-                    .fill(bg)
-                    .inner_margin(Margin::symmetric(8, 8))
-                    .stroke(Stroke::new(1.0, border)),
+                    .fill(pal.sidebar_bg)
+                    .inner_margin(Margin::symmetric(margin_x, 8))
+                    .stroke(Stroke::new(1.0, pal.border)),
             )
             .show(ui, |ui| {
-                // Top elevated segmented tabs: 缩略图 / 目录
-                let thumb_lbl = format!("缩略图 ({})", self.page_sizes.len());
-                let outline_lbl = if self.outline.is_empty() {
+                let panel_rect = ui.max_rect().expand(8.0);
+                let sidebar_hovered = ctx.input(|i| {
+                    i.pointer
+                        .hover_pos()
+                        .is_some_and(|p| panel_rect.contains(p))
+                });
+
+                let total_pages = self.page_sizes.len();
+                let avail_header_w = ui.available_width();
+                let thumb_tip = format!("缩略图（共 {} 页）— 点击快速跳转", total_pages);
+                let outline_tip = if self.outline.is_empty() {
+                    "目录（当前文档无书签）".to_string()
+                } else {
+                    format!("目录（共 {} 项书签）— 按章节快速跳转", self.outline.len())
+                };
+
+                // Adaptive 28pt segmented header: counts -> short labels -> icons-only, never overflows.
+                let thumb_count_lbl = format!("缩略图 ({})", total_pages);
+                let outline_count_lbl = if self.outline.is_empty() {
                     "目录".to_string()
                 } else {
                     format!("目录 ({})", self.outline.len())
                 };
-                if let Some(next_tab) = ui_kit::segmented_control(
-                    ui,
-                    &pal,
-                    "pdf_sidebar_seg",
-                    self.sidebar_tab,
-                    &[
-                        (
-                            SidebarTab::Thumbnails,
-                            None,
-                            &thumb_lbl,
-                            "浏览每一页的缩略图，点击快速跳转",
-                        ),
-                        (
-                            SidebarTab::Outline,
-                            None,
-                            &outline_lbl,
-                            "按 PDF 内置章节书签快速跳转",
-                        ),
-                    ],
-                ) {
+                let with_counts_w =
+                    ui_kit::segments_width(ui, false, &[&thumb_count_lbl, &outline_count_lbl]);
+                let short_w = ui_kit::segments_width(ui, false, &["缩略图", "目录"]);
+                let icons_w = ui_kit::segments_width(ui, true, &["", ""]);
+                let header_style =
+                    select_sidebar_header_style(avail_header_w, with_counts_w, short_w);
+                let (seg_w, seg_items) = match header_style {
+                    SidebarHeaderStyle::WithCounts => (
+                        with_counts_w,
+                        [
+                            (
+                                SidebarTab::Thumbnails,
+                                None,
+                                thumb_count_lbl.as_str(),
+                                thumb_tip.as_str(),
+                            ),
+                            (
+                                SidebarTab::Outline,
+                                None,
+                                outline_count_lbl.as_str(),
+                                outline_tip.as_str(),
+                            ),
+                        ],
+                    ),
+                    SidebarHeaderStyle::ShortLabels => (
+                        short_w,
+                        [
+                            (SidebarTab::Thumbnails, None, "缩略图", thumb_tip.as_str()),
+                            (SidebarTab::Outline, None, "目录", outline_tip.as_str()),
+                        ],
+                    ),
+                    SidebarHeaderStyle::IconsOnly => (
+                        icons_w,
+                        [
+                            (
+                                SidebarTab::Thumbnails,
+                                Some(ui_kit::Icon::Grid),
+                                "",
+                                thumb_tip.as_str(),
+                            ),
+                            (
+                                SidebarTab::Outline,
+                                Some(ui_kit::Icon::Outline),
+                                "",
+                                outline_tip.as_str(),
+                            ),
+                        ],
+                    ),
+                };
+
+                let pad_left = ((avail_header_w - seg_w) * 0.5).max(0.0).floor();
+                let mut next_tab_opt = None;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    if pad_left > 0.0 {
+                        ui.add_space(pad_left);
+                    }
+                    next_tab_opt = ui_kit::segmented_control(
+                        ui,
+                        &pal,
+                        "pdf_sidebar_seg",
+                        self.sidebar_tab,
+                        &seg_items,
+                    );
+                });
+                if let Some(next_tab) = next_tab_opt {
                     self.sidebar_tab = next_tab;
+                    self.sidebar_follow = Some(SidebarFollowRequest {
+                        page: self.current_page,
+                        kind: SidebarFollowKind::Explicit,
+                    });
                 }
+
                 ui.add_space(6.0);
                 let lr = ui.available_rect_before_wrap();
                 ui.painter().line_segment(
-                    [
-                        Pos2::new(lr.min.x, lr.min.y),
-                        Pos2::new(lr.max.x, lr.min.y),
-                    ],
+                    [Pos2::new(lr.min.x, lr.min.y), Pos2::new(lr.max.x, lr.min.y)],
                     Stroke::new(1.0, pal.divider),
                 );
                 ui.add_space(6.0);
 
+                let body_h = ui.available_height().max(40.0);
+
                 match self.sidebar_tab {
                     SidebarTab::Thumbnails => {
-                        let total = self.page_sizes.len();
-                        let avail_w = (ui.available_width() - 16.0).clamp(96.0, 260.0);
-                        // Compute uniform row height from page 0 aspect ratio for O(1) virtualized sidebar scrolling.
+                        let total = total_pages;
+                        let content_w = (ui.available_width()
+                            - ui.spacing().scroll.allocated_width())
+                        .max(56.0);
+                        let thumb_max_w = (content_w - 20.0).clamp(48.0, 220.0);
+                        // Uniform virtualized row height (bounded for 520x360 short windows).
                         let aspect = self
                             .page_sizes
                             .first()
@@ -2027,199 +2651,575 @@ impl PdfViewer {
                                 (ph / pw.max(1.0)).clamp(0.55, 1.65)
                             })
                             .unwrap_or(1.414);
-                        let thumb_box_h = (avail_w * aspect).clamp(90.0, 260.0);
-                        let row_h = thumb_box_h + 32.0;
+                        let max_thumb_h = (body_h - THUMB_SLOT_CHROME_H - 12.0).clamp(56.0, 220.0);
+                        let thumb_box_h = (thumb_max_w * aspect).clamp(44.0, max_thumb_h);
+                        let slot_h = thumb_box_h + THUMB_SLOT_CHROME_H;
+                        let row_stride = slot_h + THUMB_ROW_GAP;
+
+                        let current_rows =
+                            active_page_span(self.current_page, self.page_layout, total);
+                        let follow_req = self.sidebar_follow.take();
+                        let explicit_follow =
+                            follow_req.is_some_and(|r| r.kind == SidebarFollowKind::Explicit);
+                        let follow_rows = follow_req
+                            .and_then(|r| active_page_span(r.page, self.page_layout, total))
+                            .or(current_rows);
+
+                        let (programmatic_offset, active_pos, show_locate_bar) =
+                            self.thumb_scroll.plan_frame(
+                                follow_req.map(|r| r.kind),
+                                follow_rows,
+                                current_rows,
+                                slot_h,
+                                row_stride,
+                                total,
+                                body_h,
+                                sidebar_hovered,
+                                now,
+                            );
 
                         let mut scroll = ScrollArea::vertical()
-                            .id_salt("pdf_thumb_scroll")
+                            .id_salt(("pdf_thumb_scroll", pane_id, &self.current_path))
+                            .max_height(
+                                (body_h - if show_locate_bar { 30.0 } else { 0.0 }).max(40.0),
+                            )
                             .auto_shrink([false, false]);
-                        if let Some(follow_p) = self.sidebar_follow_page.take() {
-                            let target_y =
-                                (follow_p as f32 * row_h - ui.available_height() * 0.35).max(0.0);
+                        if let Some(target_y) = programmatic_offset {
                             scroll = scroll.vertical_scroll_offset(target_y);
                         }
 
-                        scroll.show_rows(ui, row_h, total, |ui, range| {
-                            // Only request thumbnails for visible sidebar rows + 2 ahead/behind!
-                            let req_start = range.start.saturating_sub(1);
-                            let req_end = (range.end + 2).min(total);
-                            for p in req_start..req_end {
-                                self.request_thumb_if_needed(p);
-                            }
-
-                            for p in range {
-                                let is_cur = match self.page_layout {
-                                    PdfPageLayout::SinglePage => p == self.current_page,
-                                    PdfPageLayout::TwoPageSpread => {
-                                        let base = (self.current_page / 2) * 2;
-                                        p == base || p == base + 1
+                        let scroll_out = ui
+                            .scope(|ui| {
+                                ui.spacing_mut().item_spacing.y = THUMB_ROW_GAP;
+                                scroll.show_rows(ui, slot_h, total, |ui, range| {
+                                    for p in
+                                        range.start.saturating_sub(1)..(range.end + 2).min(total)
+                                    {
+                                        self.request_thumb_if_needed(p);
                                     }
-                                };
-                                let (pw, ph) = self.effective_page_size(p);
-                                let p_aspect = (ph / pw.max(1.0)).clamp(0.45, 2.0);
-                                let mut w = avail_w;
-                                let mut h = w * p_aspect;
-                                if h > thumb_box_h {
-                                    h = thumb_box_h;
-                                    w = h / p_aspect;
-                                }
+                                    let draw_max_w =
+                                        (ui.available_width() - 20.0).max(36.0).min(thumb_max_w);
 
-                                let (slot_rect, resp) = ui.allocate_exact_size(
-                                    Vec2::new(ui.available_width(), row_h - 4.0),
-                                    Sense::click(),
-                                );
-                                if resp.hovered() {
-                                    ui.set_cursor_icon(CursorIcon::PointingHand);
-                                }
-                                if resp.clicked() {
-                                    jump_target = Some(p);
-                                }
+                                    for p in range {
+                                        let is_cur =
+                                            current_rows.is_some_and(|(s, e)| p >= s && p <= e);
+                                        let (pw, ph) = self.effective_page_size(p);
+                                        let p_aspect = (ph / pw.max(1.0)).clamp(0.45, 2.0);
+                                        let mut w = draw_max_w;
+                                        let mut h = w * p_aspect;
+                                        if h > thumb_box_h {
+                                            h = thumb_box_h;
+                                            w = (h / p_aspect).min(draw_max_w);
+                                        }
 
-                                let painter = ui.painter_at(slot_rect);
-                                if is_cur || resp.hovered() {
-                                    let hl = if is_cur {
-                                        active_ring.gamma_multiply(0.14)
-                                    } else {
-                                        Color32::from_rgba_unmultiplied(140, 155, 175, 24)
-                                    };
-                                    painter.rect_filled(slot_rect.shrink(1.0), 6.0, hl);
-                                }
+                                        // Allocate exact `slot_h` so `show_rows` stride has zero cumulative drift.
+                                        let (slot_rect, resp) = ui.allocate_exact_size(
+                                            Vec2::new(ui.available_width(), slot_h),
+                                            Sense::click(),
+                                        );
+                                        if resp.hovered() {
+                                            ui.set_cursor_icon(CursorIcon::PointingHand);
+                                        }
+                                        if resp.clicked() {
+                                            jump_target = Some((p, None));
+                                        }
 
-                                let thumb_rect = Rect::from_center_size(
-                                    Pos2::new(
-                                        slot_rect.center().x,
-                                        slot_rect.min.y + thumb_box_h * 0.5 + 4.0,
-                                    ),
-                                    Vec2::new(w, h),
-                                );
+                                        let painter = ui.painter_at(slot_rect);
+                                        let card = slot_rect.shrink(1.0);
+                                        if is_cur {
+                                            painter.rect_filled(
+                                                card,
+                                                CornerRadius::same(7),
+                                                pal.active_pill_bg,
+                                            );
+                                            painter.rect_stroke(
+                                                card,
+                                                CornerRadius::same(7),
+                                                Stroke::new(1.0, pal.accent.linear_multiply(0.32)),
+                                                StrokeKind::Inside,
+                                            );
+                                            let bar = Rect::from_min_size(
+                                                Pos2::new(card.min.x + 2.0, card.min.y + 6.0),
+                                                Vec2::new(3.0, (card.height() - 12.0).max(8.0)),
+                                            );
+                                            painter.rect_filled(
+                                                bar,
+                                                CornerRadius::same(2),
+                                                pal.accent,
+                                            );
+                                        } else if resp.hovered() {
+                                            painter.rect_filled(
+                                                card,
+                                                CornerRadius::same(7),
+                                                pal.hover_fill,
+                                            );
+                                        }
 
-                                // Subtle shadow + page thumbnail bitmap (or main page texture fallback!)
-                                painter.rect_filled(
-                                    thumb_rect.translate(Vec2::new(0.0, 2.0)),
-                                    2.0,
-                                    Color32::from_rgba_unmultiplied(0, 0, 0, 55),
-                                );
-                                painter.rect_filled(thumb_rect, 2.0, card_bg);
+                                        let thumb_rect = Rect::from_center_size(
+                                            Pos2::new(
+                                                slot_rect.center().x + 1.0,
+                                                slot_rect.min.y + 6.0 + thumb_box_h * 0.5,
+                                            ),
+                                            Vec2::new(w, h),
+                                        );
+                                        painter.rect_filled(
+                                            thumb_rect.translate(Vec2::new(0.0, 1.5)),
+                                            CornerRadius::same(2),
+                                            pal.shadow_color.linear_multiply(0.65),
+                                        );
+                                        painter.rect_filled(
+                                            thumb_rect,
+                                            CornerRadius::same(2),
+                                            pal.pdf_sheet_bg,
+                                        );
 
-                                if let Some((tex, rot, _ep)) = self.thumb_textures.get(&p) {
-                                    paint_page_tex_with_rot(
-                                        &painter,
-                                        tex.id(),
-                                        thumb_rect,
-                                        (self.rotation_quarters + 4 - *rot) % 4,
-                                    );
-                                } else if let Some(main_cached) = self.page_textures.get(&p) {
-                                    paint_page_tex_with_rot(
-                                        &painter,
-                                        main_cached.tex.id(),
-                                        thumb_rect,
-                                        (self.rotation_quarters + 4 - main_cached.rendered_rot) % 4,
-                                    );
-                                } else {
-                                    painter.text(
-                                        thumb_rect.center(),
-                                        egui::Align2::CENTER_CENTER,
-                                        format!("{}", p + 1),
-                                        FontId::monospace(12.0),
-                                        Color32::from_gray(130),
-                                    );
-                                }
+                                        if let Some((tex, rot, _)) = self.thumb_textures.get(&p) {
+                                            paint_page_tex_with_rot(
+                                                &painter,
+                                                tex.id(),
+                                                thumb_rect,
+                                                (self.rotation_quarters + 4 - *rot) % 4,
+                                            );
+                                        } else if let Some(main_cached) = self.page_textures.get(&p)
+                                        {
+                                            paint_page_tex_with_rot(
+                                                &painter,
+                                                main_cached.tex.id(),
+                                                thumb_rect,
+                                                (self.rotation_quarters + 4
+                                                    - main_cached.rendered_rot)
+                                                    % 4,
+                                            );
+                                        } else {
+                                            // Quiet paper skeleton while thumbnail renders.
+                                            let inner = thumb_rect.shrink2(Vec2::new(
+                                                (thumb_rect.width() * 0.14).max(4.0),
+                                                (thumb_rect.height() * 0.14).max(5.0),
+                                            ));
+                                            if inner.width() >= 18.0 && inner.height() >= 22.0 {
+                                                let skel = pal.divider.gamma_multiply(0.75);
+                                                for (li, frac) in
+                                                    [0.62_f32, 0.84, 0.52].iter().enumerate()
+                                                {
+                                                    let ly = inner.min.y + li as f32 * 6.0;
+                                                    if ly + 2.5 < inner.center().y {
+                                                        painter.rect_filled(
+                                                            Rect::from_min_size(
+                                                                Pos2::new(inner.min.x, ly),
+                                                                Vec2::new(
+                                                                    inner.width() * *frac,
+                                                                    2.2,
+                                                                ),
+                                                            ),
+                                                            CornerRadius::same(1),
+                                                            skel,
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                            painter.text(
+                                                Pos2::new(
+                                                    thumb_rect.center().x,
+                                                    thumb_rect.center().y
+                                                        + thumb_rect.height() * 0.10,
+                                                ),
+                                                Align2::CENTER_CENTER,
+                                                format!("{}", p + 1),
+                                                FontId::monospace(11.5),
+                                                pal.muted,
+                                            );
+                                        }
 
-                                let frame_stroke = if is_cur {
-                                    Stroke::new(2.0, active_ring)
-                                } else {
-                                    Stroke::new(1.0, border)
-                                };
-                                painter.rect_stroke(
-                                    thumb_rect,
-                                    2.0,
-                                    frame_stroke,
-                                    egui::StrokeKind::Outside,
-                                );
+                                        let frame_stroke = if is_cur {
+                                            Stroke::new(2.0, pal.accent)
+                                        } else if resp.hovered() {
+                                            Stroke::new(1.2, pal.accent.linear_multiply(0.55))
+                                        } else {
+                                            Stroke::new(1.0, pal.border)
+                                        };
+                                        painter.rect_stroke(
+                                            thumb_rect,
+                                            CornerRadius::same(2),
+                                            frame_stroke,
+                                            StrokeKind::Outside,
+                                        );
 
-                                // Page number label below thumbnail
-                                painter.text(
-                                    Pos2::new(slot_rect.center().x, slot_rect.max.y - 10.0),
-                                    egui::Align2::CENTER_CENTER,
-                                    format!("{}", p + 1),
-                                    FontId::monospace(11.5),
-                                    if is_cur {
-                                        active_ring
-                                    } else if dark_mode {
-                                        Color32::from_gray(175)
-                                    } else {
-                                        Color32::from_gray(95)
-                                    },
-                                );
-                            }
-                        });
+                                        let page_str = format!("{}", p + 1);
+                                        let page_font = FontId::monospace(11.2);
+                                        let lbl_center =
+                                            Pos2::new(slot_rect.center().x, slot_rect.max.y - 11.5);
+                                        if is_cur {
+                                            let tw = painter
+                                                .layout_no_wrap(
+                                                    page_str.clone(),
+                                                    page_font.clone(),
+                                                    pal.on_accent,
+                                                )
+                                                .size()
+                                                .x;
+                                            let pill = Rect::from_center_size(
+                                                lbl_center,
+                                                Vec2::new((tw + 14.0).max(26.0), 16.5),
+                                            );
+                                            painter.rect_filled(
+                                                pill,
+                                                CornerRadius::same(8),
+                                                pal.accent,
+                                            );
+                                            painter.text(
+                                                lbl_center,
+                                                Align2::CENTER_CENTER,
+                                                page_str,
+                                                page_font,
+                                                pal.on_accent,
+                                            );
+                                        } else {
+                                            painter.text(
+                                                lbl_center,
+                                                Align2::CENTER_CENTER,
+                                                page_str,
+                                                page_font,
+                                                if resp.hovered() { pal.text } else { pal.muted },
+                                            );
+                                        }
+                                        ui_kit::focus_ring(ui, &resp, &pal);
+                                        let _ = resp.on_hover_text(format!(
+                                            "第 {} / {} 页",
+                                            p + 1,
+                                            total
+                                        ));
+                                    }
+                                })
+                            })
+                            .inner;
+
+                        self.thumb_scroll.finish_frame(
+                            current_rows,
+                            slot_h,
+                            row_stride,
+                            scroll_out.state.clamped_offset().y,
+                            scroll_out.inner_rect.height(),
+                            programmatic_offset.is_some(),
+                            explicit_follow,
+                            now,
+                        );
+                        if show_locate_bar {
+                            ui.add_space(4.0);
+                            locate_clicked = draw_sidebar_locate_pill(
+                                ui,
+                                &pal,
+                                active_pos,
+                                self.current_page.min(total.saturating_sub(1)) + 1,
+                                false,
+                            );
+                        }
                     }
                     SidebarTab::Outline => {
                         if self.outline.is_empty() {
-                            ui.add_space(20.0);
+                            self.sidebar_follow = None;
+                            let compact = ui.available_width() < 138.0;
+                            ui.add_space((body_h * 0.14).clamp(14.0, 44.0));
                             ui.vertical_centered(|ui| {
-                                ui.label(RichText::new("该 PDF 未包含书签目录").size(12.5).weak());
-                                ui.add_space(6.0);
-                                ui.label(
-                                    RichText::new("可切换至「缩略图」快速预览跳转")
-                                        .size(11.5)
-                                        .weak(),
+                                let (icon_r, _) =
+                                    ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
+                                ui.painter()
+                                    .circle_filled(icon_r.center(), 17.0, pal.control_bg);
+                                ui.painter().circle_stroke(
+                                    icon_r.center(),
+                                    17.0,
+                                    Stroke::new(1.0, pal.border),
                                 );
+                                ui_kit::draw_icon(
+                                    ui.painter(),
+                                    icon_r.center(),
+                                    16.0,
+                                    ui_kit::Icon::Outline,
+                                    pal.muted,
+                                );
+                                ui.add_space(10.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(if compact {
+                                            "无目录书签"
+                                        } else {
+                                            "当前 PDF 无目录书签"
+                                        })
+                                        .size(12.2)
+                                        .color(pal.text),
+                                    )
+                                    .wrap(),
+                                );
+                                ui.add_space(4.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(if compact {
+                                            "可用缩略图跳转"
+                                        } else {
+                                            "可切换至缩略图按页预览与跳转"
+                                        })
+                                        .size(11.3)
+                                        .color(pal.muted),
+                                    )
+                                    .wrap(),
+                                );
+                                ui.add_space(12.0);
+                                if ui_kit::outlined_button(
+                                    ui,
+                                    &pal,
+                                    Some(ui_kit::Icon::Grid),
+                                    if compact {
+                                        "缩略图"
+                                    } else {
+                                        "切换至缩略图"
+                                    },
+                                    false,
+                                    "切换到页面缩略图导航",
+                                )
+                                .clicked()
+                                {
+                                    switch_to_thumbnails = true;
+                                }
                             });
                         } else {
-                            ScrollArea::vertical()
-                                .id_salt("pdf_outline_scroll")
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| {
-                                    ui.spacing_mut().item_spacing.y = 3.0;
-                                    for item in &self.outline {
-                                        let is_cur = item.page_index == self.current_page;
-                                        let indent = (item.depth.min(4) as f32) * 12.0;
-                                        ui.horizontal(|ui| {
-                                            ui.add_space(indent);
-                                            let txt = RichText::new(&item.title)
-                                                .size(if item.depth == 0 { 12.5 } else { 12.0 })
-                                                .color(if is_cur {
-                                                    active_ring
-                                                } else if dark_mode {
-                                                    Color32::from_gray(220)
-                                                } else {
-                                                    Color32::from_gray(38)
-                                                });
-                                            let r = ui.add(
-                                                egui::Button::new(txt)
-                                                    .frame(false)
-                                                    .truncate(),
+                            let total_items = self.outline.len();
+                            let row_h = OUTLINE_ROW_H;
+                            let row_stride = OUTLINE_ROW_H + OUTLINE_ROW_GAP;
+                            let active_outline_idx = resolve_active_outline_index(
+                                &self.outline,
+                                self.current_page,
+                                self.page_layout,
+                                total_pages,
+                                self.selected_outline_idx,
+                            );
+                            let current_rows = active_outline_idx.map(|i| (i, i));
+                            let follow_req = self.sidebar_follow.take();
+                            let explicit_follow =
+                                follow_req.is_some_and(|r| r.kind == SidebarFollowKind::Explicit);
+                            let follow_rows = follow_req
+                                .and_then(|r| {
+                                    resolve_active_outline_index(
+                                        &self.outline,
+                                        r.page,
+                                        self.page_layout,
+                                        total_pages,
+                                        self.selected_outline_idx,
+                                    )
+                                    .map(|i| (i, i))
+                                })
+                                .or(current_rows);
+
+                            let (programmatic_offset, active_pos, show_locate_bar) =
+                                self.outline_scroll.plan_frame(
+                                    follow_req.map(|r| r.kind),
+                                    follow_rows,
+                                    current_rows,
+                                    row_h,
+                                    row_stride,
+                                    total_items,
+                                    body_h,
+                                    sidebar_hovered,
+                                    now,
+                                );
+
+                            let page_font = FontId::monospace(10.5);
+                            let base_page_num_w = ui
+                                .painter()
+                                .layout_no_wrap(
+                                    format!("{}", total_pages.max(1)),
+                                    page_font.clone(),
+                                    pal.muted,
+                                )
+                                .size()
+                                .x
+                                .ceil();
+
+                            let mut scroll = ScrollArea::vertical()
+                                .id_salt(("pdf_outline_scroll", pane_id, &self.current_path))
+                                .max_height(
+                                    (body_h - if show_locate_bar { 30.0 } else { 0.0 }).max(40.0),
+                                )
+                                .auto_shrink([false, false]);
+                            if let Some(target_y) = programmatic_offset {
+                                scroll = scroll.vertical_scroll_offset(target_y);
+                            }
+
+                            let scroll_out = ui
+                                .scope(|ui| {
+                                    ui.spacing_mut().item_spacing.y = OUTLINE_ROW_GAP;
+                                    scroll.show_rows(ui, row_h, total_items, |ui, range| {
+                                        for idx in range {
+                                            let item = &self.outline[idx];
+                                            let is_cur = active_outline_idx == Some(idx);
+                                            let (row_rect, resp) = ui.allocate_exact_size(
+                                                Vec2::new(ui.available_width(), row_h),
+                                                Sense::click(),
                                             );
-                                            if r.hovered() {
+                                            let hovered = resp.hovered();
+                                            if hovered {
                                                 ui.set_cursor_icon(CursorIcon::PointingHand);
                                             }
-                                            if r.clicked() {
-                                                jump_target = Some(item.page_index);
+                                            if resp.clicked() {
+                                                jump_target = Some((item.page_index, Some(idx)));
                                             }
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(Align::Center),
-                                                |ui| {
-                                                    ui.label(
-                                                        RichText::new(format!(
-                                                            "{}",
-                                                            item.page_index + 1
-                                                        ))
-                                                        .font(FontId::monospace(10.5))
-                                                        .weak(),
-                                                    );
+
+                                            let p = ui.painter();
+                                            if is_cur {
+                                                p.rect_filled(
+                                                    row_rect,
+                                                    CornerRadius::same(6),
+                                                    pal.active_pill_bg,
+                                                );
+                                                let bar = Rect::from_min_size(
+                                                    Pos2::new(
+                                                        row_rect.min.x + 1.5,
+                                                        row_rect.min.y + 4.0,
+                                                    ),
+                                                    Vec2::new(
+                                                        2.5,
+                                                        (row_rect.height() - 8.0).max(8.0),
+                                                    ),
+                                                );
+                                                p.rect_filled(
+                                                    bar,
+                                                    CornerRadius::same(1),
+                                                    pal.accent,
+                                                );
+                                            } else if hovered {
+                                                p.rect_filled(
+                                                    row_rect,
+                                                    CornerRadius::same(6),
+                                                    pal.hover_fill,
+                                                );
+                                            }
+
+                                            let page_label = format!("{}", item.page_index + 1);
+                                            let page_num_w = if item.page_index + 1 > total_pages {
+                                                p.layout_no_wrap(
+                                                    page_label.clone(),
+                                                    page_font.clone(),
+                                                    pal.muted,
+                                                )
+                                                .size()
+                                                .x
+                                                .ceil()
+                                                .max(base_page_num_w)
+                                            } else {
+                                                base_page_num_w
+                                            };
+                                            let metrics = compute_outline_row_metrics(
+                                                row_rect.width(),
+                                                item.depth,
+                                                page_num_w,
+                                            );
+
+                                            if item.depth > 0 && metrics.indent >= 5.0 {
+                                                p.circle_filled(
+                                                    Pos2::new(
+                                                        row_rect.min.x + metrics.title_x - 4.5,
+                                                        row_rect.center().y,
+                                                    ),
+                                                    1.4,
+                                                    if is_cur { pal.accent } else { pal.divider },
+                                                );
+                                            }
+
+                                            let display_title =
+                                                normalize_outline_title(&item.title);
+                                            let title_size =
+                                                if item.depth == 0 { 12.2 } else { 11.6 };
+                                            let title_color = if is_cur {
+                                                pal.active_pill_text
+                                            } else if hovered || item.depth == 0 {
+                                                pal.text
+                                            } else {
+                                                pal.muted
+                                            };
+                                            let title_rect = Rect::from_min_size(
+                                                Pos2::new(
+                                                    row_rect.min.x + metrics.title_x,
+                                                    row_rect.min.y,
+                                                ),
+                                                Vec2::new(metrics.title_max_w, row_rect.height()),
+                                            );
+                                            let elided = ui_kit::text_line(
+                                                ui,
+                                                title_rect,
+                                                &display_title,
+                                                title_size,
+                                                title_color,
+                                            );
+
+                                            p.text(
+                                                Pos2::new(
+                                                    row_rect.min.x + metrics.page_right_x,
+                                                    row_rect.center().y,
+                                                ),
+                                                Align2::RIGHT_CENTER,
+                                                page_label,
+                                                page_font.clone(),
+                                                if is_cur {
+                                                    pal.active_pill_text
+                                                } else {
+                                                    pal.muted
                                                 },
                                             );
-                                        });
-                                    }
-                                });
+                                            ui_kit::focus_ring(ui, &resp, &pal);
+                                            if elided || item.depth > 4 {
+                                                let _ = resp.on_hover_text(format!(
+                                                    "{}\n第 {} 页",
+                                                    display_title,
+                                                    item.page_index + 1
+                                                ));
+                                            }
+                                        }
+                                    })
+                                })
+                                .inner;
+
+                            self.outline_scroll.finish_frame(
+                                current_rows,
+                                row_h,
+                                row_stride,
+                                scroll_out.state.clamped_offset().y,
+                                scroll_out.inner_rect.height(),
+                                programmatic_offset.is_some(),
+                                explicit_follow,
+                                now,
+                            );
+                            if show_locate_bar {
+                                ui.add_space(4.0);
+                                locate_clicked = draw_sidebar_locate_pill(
+                                    ui,
+                                    &pal,
+                                    active_pos,
+                                    self.current_page.min(total_pages.saturating_sub(1)) + 1,
+                                    true,
+                                );
+                            }
                         }
                     }
                 }
             });
 
-        if let Some(target_p) = jump_target {
-            self.jump_to_page(target_p + 1, &ctx);
+        if switch_to_thumbnails {
+            self.sidebar_tab = SidebarTab::Thumbnails;
+            self.sidebar_follow = Some(SidebarFollowRequest {
+                page: self.current_page,
+                kind: SidebarFollowKind::Explicit,
+            });
+            ctx.request_repaint();
+        } else if let Some((target_p, outline_idx)) = jump_target {
+            self.jump_to_page_from_sidebar(target_p, outline_idx, &ctx);
+        } else if locate_clicked {
+            match self.sidebar_tab {
+                SidebarTab::Thumbnails => self.thumb_scroll.reset_detach(),
+                SidebarTab::Outline => self.outline_scroll.reset_detach(),
+            }
+            self.sidebar_follow = Some(SidebarFollowRequest {
+                page: self.current_page,
+                kind: SidebarFollowKind::Explicit,
+            });
+            ctx.request_repaint();
         }
     }
 
@@ -2308,7 +3308,7 @@ impl PdfViewer {
         let pal = theme.palette();
         let dark_mode = theme.is_dark();
 
-        if search.open {
+        if search.open || !self.last_search_query.is_empty() || !self.search_hits.is_empty() {
             self.trigger_search(search, &ctx);
         }
 
@@ -2471,11 +3471,26 @@ impl PdfViewer {
         }
 
         if detected_current_page != self.current_page {
+            let same_spread = self.page_layout == PdfPageLayout::TwoPageSpread
+                && (detected_current_page / 2) == (self.current_page / 2);
             self.current_page = detected_current_page;
-            self.sidebar_follow_page = Some(detected_current_page);
+            if !same_spread {
+                self.selected_outline_idx = None;
+                // Do not clobber a pending explicit navigation jump with a passive scroll tick.
+                if !matches!(
+                    self.sidebar_follow.map(|r| r.kind),
+                    Some(SidebarFollowKind::Explicit)
+                ) {
+                    self.sidebar_follow = Some(SidebarFollowRequest {
+                        page: detected_current_page,
+                        kind: SidebarFollowKind::Passive,
+                    });
+                }
+            }
             if !self.page_jump_editing {
                 self.page_jump_input = (self.current_page + 1).to_string();
             }
+            ctx.request_repaint();
         }
 
         self.last_visible_pages = visible_pages.clone();
@@ -2668,7 +3683,7 @@ impl PdfViewer {
             }
 
             if let Some(layer) = self.text_layers.get(&idx) {
-                if !self.search_hits.is_empty() {
+                if search.open && !self.search_hits.is_empty() {
                     for (hit_i, hit) in self.search_hits.iter().enumerate() {
                         if hit.page != idx {
                             continue;
@@ -3938,5 +4953,361 @@ mod tests {
         for h in handles {
             h.join().expect("worker thread completed without panic or hang");
         }
+    }
+
+    #[test]
+    fn sidebar_layout_adapts_for_min_window_and_split_pane() {
+        for w in [0.0_f32, 220.0, 280.0, 339.5, f32::NAN] {
+            assert_eq!(compute_sidebar_layout(w), SidebarLayoutPlan::AutoCollapsed);
+        }
+        for w in [340.0_f32, 400.0, 520.0, 720.0, 960.0, 1440.0] {
+            let SidebarLayoutPlan::Expanded {
+                min_w,
+                default_w,
+                max_w,
+            } = compute_sidebar_layout(w)
+            else {
+                panic!("Expected expanded sidebar at pane_w={w}");
+            };
+            assert!(min_w >= SIDEBAR_COMPACT_MIN_W && min_w <= default_w && default_w <= max_w);
+            assert!(w - default_w >= SIDEBAR_MIN_MAIN_CANVAS_W - 0.1);
+            assert!(w - max_w >= SIDEBAR_MIN_MAIN_CANVAS_W - 0.1);
+        }
+        assert_eq!(
+            select_sidebar_header_style(180.0, 165.0, 104.0),
+            SidebarHeaderStyle::WithCounts
+        );
+        assert_eq!(
+            select_sidebar_header_style(140.0, 165.0, 104.0),
+            SidebarHeaderStyle::ShortLabels
+        );
+        assert_eq!(
+            select_sidebar_header_style(96.0, 165.0, 104.0),
+            SidebarHeaderStyle::IconsOnly
+        );
+    }
+
+    #[test]
+    fn active_page_span_outline_and_row_metrics() {
+        assert_eq!(active_page_span(0, PdfPageLayout::SinglePage, 0), None);
+        assert_eq!(
+            active_page_span(3, PdfPageLayout::SinglePage, 10),
+            Some((3, 3))
+        );
+        assert_eq!(
+            active_page_span(3, PdfPageLayout::TwoPageSpread, 5),
+            Some((2, 3))
+        );
+        assert_eq!(
+            active_page_span(4, PdfPageLayout::TwoPageSpread, 5),
+            Some((4, 4))
+        );
+
+        let outline = vec![
+            PdfOutlineItem {
+                title: "Chapter 1".into(),
+                page_index: 1,
+                depth: 0,
+            },
+            PdfOutlineItem {
+                title: "1.1 Intro".into(),
+                page_index: 1,
+                depth: 1,
+            },
+            PdfOutlineItem {
+                title: "1.2 Methods".into(),
+                page_index: 3,
+                depth: 1,
+            },
+            PdfOutlineItem {
+                title: "Chapter 2".into(),
+                page_index: 7,
+                depth: 0,
+            },
+        ];
+        assert_eq!(
+            resolve_active_outline_index(&outline, 0, PdfPageLayout::SinglePage, 12, None),
+            None
+        );
+        assert_eq!(
+            resolve_active_outline_index(&outline, 1, PdfPageLayout::SinglePage, 12, None),
+            Some(0)
+        );
+        assert_eq!(
+            resolve_active_outline_index(&outline, 1, PdfPageLayout::SinglePage, 12, Some(1)),
+            Some(1)
+        );
+        assert_eq!(
+            resolve_active_outline_index(&outline, 2, PdfPageLayout::SinglePage, 12, None),
+            Some(1)
+        );
+        assert_eq!(
+            resolve_active_outline_index(&outline, 5, PdfPageLayout::SinglePage, 12, None),
+            Some(2)
+        );
+        assert_eq!(
+            resolve_active_outline_index(&outline, 6, PdfPageLayout::TwoPageSpread, 12, None),
+            Some(3)
+        );
+
+        assert!(matches!(
+            normalize_outline_title("Overview"),
+            Cow::Borrowed("Overview")
+        ));
+        assert_eq!(
+            normalize_outline_title(" Line 1\r\n\t Line 2 "),
+            "Line 1 Line 2"
+        );
+        assert_eq!(normalize_outline_title(" \t\n "), "未命名书签");
+
+        for row_w in [88.0_f32, 120.0, 160.0, 260.0] {
+            for depth in 0..=6 {
+                let m = compute_outline_row_metrics(row_w, depth, 24.0);
+                assert!(m.title_max_w >= 16.0);
+                assert!(m.title_x + m.title_max_w <= m.page_right_x - 24.0 + 0.1);
+            }
+        }
+    }
+
+    #[test]
+    fn sidebar_follow_respects_manual_scroll_and_avoids_jitter() {
+        let (row_h, row_stride, total, view_h) =
+            (150.0_f32, 150.0 + THUMB_ROW_GAP, 250usize, 460.0_f32);
+        // Already visible -> no jump.
+        assert_eq!(
+            decide_sidebar_follow_offset(
+                Some(SidebarFollowKind::Passive),
+                Some((1, 1)),
+                row_h,
+                row_stride,
+                total,
+                0.0,
+                view_h,
+                false,
+                false,
+                false
+            ),
+            None
+        );
+        // Detached / hovered / cooldown -> passive follow MUST NOT pull the user back.
+        for (det, hov, cd) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            assert_eq!(
+                decide_sidebar_follow_offset(
+                    Some(SidebarFollowKind::Passive),
+                    Some((80, 80)),
+                    row_h,
+                    row_stride,
+                    total,
+                    0.0,
+                    view_h,
+                    det,
+                    hov,
+                    cd
+                ),
+                None
+            );
+        }
+        // Passive scroll past bottom reveals row cleanly; explicit jump centers exact page 201 with zero drift.
+        let reveal_y = decide_sidebar_follow_offset(
+            Some(SidebarFollowKind::Passive),
+            Some((3, 3)),
+            row_h,
+            row_stride,
+            total,
+            0.0,
+            view_h,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        let (p3_top, p3_bot) = row_span_bounds(3, 3, row_h, row_stride);
+        assert!(p3_top >= reveal_y && p3_bot <= reveal_y + view_h);
+
+        let jump_y = decide_sidebar_follow_offset(
+            Some(SidebarFollowKind::Explicit),
+            Some((200, 200)),
+            row_h,
+            row_stride,
+            total,
+            0.0,
+            view_h,
+            true,
+            true,
+            true,
+        )
+        .unwrap();
+        let (p200_top, p200_bot) = row_span_bounds(200, 200, row_h, row_stride);
+        assert!(p200_top >= jump_y && p200_bot <= jump_y + view_h);
+
+        // Tracker: resize does not detach; manual scroll away detaches; scrolling back re-attaches.
+        let mut tracker = SidebarScrollTracker::default();
+        let t0 = Instant::now();
+        tracker.finish_frame(
+            Some((0, 0)),
+            row_h,
+            row_stride,
+            0.0,
+            view_h,
+            false,
+            false,
+            t0,
+        );
+        tracker.finish_frame(
+            Some((0, 0)),
+            130.0,
+            136.0,
+            240.0,
+            view_h,
+            false,
+            false,
+            t0 + Duration::from_millis(20),
+        );
+        assert!(!tracker.detached, "resize must not detach");
+        tracker.finish_frame(
+            Some((0, 0)),
+            130.0,
+            136.0,
+            2800.0,
+            view_h,
+            false,
+            false,
+            t0 + Duration::from_millis(60),
+        );
+        assert!(tracker.detached);
+        assert_eq!(
+            classify_active_row_position(Some((0, 0)), 130.0, 136.0, tracker.offset_y, view_h),
+            ActiveRowPosition::Above
+        );
+        tracker.finish_frame(
+            Some((0, 0)),
+            130.0,
+            136.0,
+            10.0,
+            view_h,
+            false,
+            false,
+            t0 + Duration::from_millis(120),
+        );
+        assert!(!tracker.detached);
+    }
+
+    #[test]
+    fn pdf_sidebar_headless_ui_and_search_close_cleanup() {
+        let ctx = Context::default();
+        let mut viewer = PdfViewer::new(ctx.clone());
+        viewer.page_sizes = vec![(595.0, 842.0); 12];
+        viewer.outline = vec![
+            PdfOutlineItem {
+                title:
+                    "1. Very Long Academic Chapter Title That Must Ellipsize Without Hiding Page"
+                        .into(),
+                page_index: 0,
+                depth: 0,
+            },
+            PdfOutlineItem {
+                title: "1.1 Deeply Nested\nSubsection".into(),
+                page_index: 4,
+                depth: 5,
+            },
+        ];
+        viewer.show_sidebar = true;
+        viewer.sidebar_user_toggled = true;
+
+        let mut search = SearchState::default();
+        let run_frame =
+            |v: &mut PdfViewer, s: &mut SearchState, theme: AppTheme, w: f32, h: f32| {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h))),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    // The app gives the reader an unpadded pane. The default panel adds
+                    // extra margins on both sides, shrinking a 220 pt split before layout.
+                    egui::CentralPanel::default()
+                        .frame(Frame::NONE)
+                        .show(ui, |ui| {
+                            v.ui(ui, theme, s, ModifierWheel::default(), &[]);
+                        });
+                });
+                out.textures_delta.clear();
+            };
+
+        // 220x360 narrow split: auto-collapses sidebar without mutating user's `show_sidebar`.
+        run_frame(&mut viewer, &mut search, AppTheme::Light, 220.0, 360.0);
+        assert!(viewer.show_sidebar);
+        // Only the 13 pt vertical scrollbar should consume space in a collapsed split.
+        assert!((viewer.last_viewport_rect.width() - 207.0).abs() <= 0.5);
+
+        // 520x360 min window across all 3 themes & both tabs + empty outline state.
+        for theme in [AppTheme::Light, AppTheme::EyeCare, AppTheme::Dark] {
+            theme.apply_egui_visuals(&ctx);
+            for tab in [SidebarTab::Thumbnails, SidebarTab::Outline] {
+                viewer.sidebar_tab = tab;
+                run_frame(&mut viewer, &mut search, theme, 520.0, 360.0);
+                assert!(viewer.last_viewport_rect.width() >= SIDEBAR_MIN_MAIN_CANVAS_W - 20.0);
+            }
+        }
+        viewer.outline.clear();
+        viewer.sidebar_tab = SidebarTab::Outline;
+        run_frame(&mut viewer, &mut search, AppTheme::Dark, 520.0, 360.0);
+
+        // Sidebar click does not yank sidebar scroll; external jump_to_page requests Explicit follow.
+        viewer.sidebar_follow = None;
+        viewer.jump_to_page_from_sidebar(5, None, &ctx);
+        assert_eq!(viewer.current_page, 5);
+        assert!(viewer.sidebar_follow.is_none());
+        viewer.jump_to_page(10, &ctx);
+        assert_eq!(
+            viewer.sidebar_follow,
+            Some(SidebarFollowRequest {
+                page: 9,
+                kind: SidebarFollowKind::Explicit
+            })
+        );
+
+        // Closing search (both with cleared query and with preserved query) clears stale highlights & cancels worker.
+        for closed_query in ["", "cell"] {
+            viewer.last_search_query = "cell".to_string();
+            viewer.search_hits.push(PdfSearchHit {
+                page: 0,
+                char_start: 0,
+                char_end: 4,
+            });
+            let sid_before = viewer.active_search.load(Ordering::Acquire);
+            let mut closed = SearchState {
+                open: false,
+                query: closed_query.to_string(),
+                total_matches: 1,
+                current_match: 1,
+                searching: true,
+                ..Default::default()
+            };
+            run_frame(&mut viewer, &mut closed, AppTheme::Light, 640.0, 480.0);
+            assert!(viewer.last_search_query.is_empty());
+            assert!(viewer.search_hits.is_empty());
+            assert_eq!(closed.total_matches, 0);
+            assert!(!closed.searching);
+            assert_ne!(viewer.active_search.load(Ordering::Acquire), sid_before);
+        }
+
+        // Re-opening search with same query re-triggers cleanly, and closing before `poll()` also clears immediately.
+        let mut reopened = SearchState {
+            open: true,
+            query: "cell".into(),
+            ..Default::default()
+        };
+        viewer.trigger_search(&mut reopened, &ctx);
+        assert_eq!(viewer.last_search_query, "cell");
+        assert!(reopened.searching);
+        reopened.open = false;
+        let _ = viewer.poll(&ctx, 0.016, &mut reopened);
+        assert!(viewer.last_search_query.is_empty());
+        assert!(viewer.search_hits.is_empty());
+        assert!(!reopened.searching);
     }
 }
